@@ -117,7 +117,7 @@ export function Header({ state, children }: { state: State | null; children?: Re
             className="flex items-center gap-1.5"
             title={
               midi.ok
-                ? `Virtual MIDI ports: "${midi.source}" out, "${midi.dest}" in`
+                ? `MIDI ports: "${midi.source}" out, "${midi.dest}" in`
                 : `MIDI: ${midi.error || "unavailable"}`
             }
           >
