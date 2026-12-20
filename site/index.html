@@ -24,6 +24,7 @@
   // ?theme=light|dark forces a theme (for screenshots); otherwise the system decides.
   (function () {
     var t = new URLSearchParams(location.search).get("theme");
+    if (t !== "light" && t !== "dark") { try { t = localStorage.getItem("theme"); } catch (e) {} }
     if (t === "light" || t === "dark") document.documentElement.dataset.theme = t;
   })();
 </script>
@@ -39,6 +40,10 @@
   <nav aria-label="Site">
     <a href="#how">How it works</a>
     <a data-repo-path="">GitHub</a>
+    <button class="theme-toggle" type="button" aria-label="Switch colour theme">
+      <svg class="i-sun" viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true"><circle cx="12" cy="12" r="4"/><path d="M12 2v2M12 20v2M4.9 4.9l1.4 1.4M17.7 17.7l1.4 1.4M2 12h2M20 12h2M4.9 19.1l1.4-1.4M17.7 6.3l1.4-1.4"/></svg>
+      <svg class="i-moon" viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M21 12.8A9 9 0 1 1 11.2 3a7 7 0 0 0 9.8 9.8z"/></svg>
+    </button>
   </nav>
 </header>
 
@@ -46,7 +51,7 @@
   <section class="hero" aria-labelledby="hero-title">
     <h1 id="hero-title">Use your Spark Control X as a MIDI foot controller.</h1>
     <div class="hero-side">
-      <p class="lede">Flintstep is a free menu-bar app for macOS. It connects to the pedal over Bluetooth and shows up in Logic, Ableton, MainStage or any other MIDI app as a device called Flintstep (Spark Control X).</p>
+      <p class="lede">Flintstep is a free menu-bar app for macOS. It connects to the pedal over Bluetooth and shows up in Logic, Ableton, MainStage or any other MIDI app as a device called Flintstep. The REACTOR Control should work too: it's the same hardware.</p>
       <div class="actions">
         <a class="btn" data-repo-path="/releases/latest"><span class="btn-led" aria-hidden="true"></span>Download for macOS</a>
         <a class="quiet" data-repo-path="">Source on GitHub</a>
@@ -184,7 +189,7 @@
         <div class="log-head">
           <span class="log-lamp"></span>
           <span>MIDI out</span>
-          <span class="log-port">Flintstep (Spark Control X)</span>
+          <span class="log-port">Flintstep</span>
         </div>
         <ol class="log-rows">
           <li class="fresh"><span class="msg">CC 81 = 127 · ch 1</span><span class="sw">II</span></li>
@@ -218,14 +223,22 @@
       <li>
         <h3>Two expression inputs</h3>
         <div>
-          <p>Plug TRS expression pedals into EXP 1 and EXP 2. Set heel and toe in Flintstep and invert the direction if you need to. Each input can also act as a switch: it fires when the pedal leaves the heel, or when you click the toe down.</p>
+          <p>Plug TRS expression pedals into EXP 1 and EXP 2. Click Calibrate and rock the pedal back and forth a few times, even sloppily, and Flintstep learns heel and toe. Pick a response curve to put the resolution where your foot wants it: gentle at the heel, an S with its own strength and centre, or your own curve through points you drag. Each input can also act as a switch: it fires when the pedal leaves the heel, or when you click the toe down.</p>
           <p class="eg"><code>EXP 1</code><span aria-hidden="true">→</span><code>CC 11 = 0 to 127 · ch 1</code></p>
+          <picture class="crop narrow t-dark">
+            <source srcset="img/curve-dark.webp" type="image/webp">
+            <img src="img/curve-dark.png" width="326" height="329" loading="lazy" decoding="async" alt="Flintstep's response curve editor. Custom is selected, and a curve through three draggable points stays low near the heel and rises steeply towards the toe. A dot on the curve shows the pedal at 62 percent sending 48.">
+          </picture>
+          <picture class="crop narrow t-light">
+            <source srcset="img/curve-light.webp" type="image/webp">
+            <img src="img/curve-light.png" width="326" height="329" loading="lazy" decoding="async" alt="Flintstep's response curve editor. Custom is selected, and a curve through three draggable points stays low near the heel and rises steeply towards the toe. A dot on the curve shows the pedal at 62 percent sending 48.">
+          </picture>
         </div>
       </li>
       <li>
         <h3>LEDs your DAW can drive</h3>
         <div>
-          <p>A switch lights while you hold it and while its toggle is on. Or turn on MIDI feedback: send the same CC back to the <code>Flintstep LEDs (Spark Control X)</code> port and the LED shows the real state, like a plugin bypassed or a track armed. The AMP and APP lamps can show MIDI traffic, the connection or USB power.</p>
+          <p>A switch lights while you hold it and while its toggle is on. Or turn on MIDI feedback: send the same CC back to the <code>Flintstep LEDs</code> port and the LED shows the real state, like a plugin bypassed or a track armed. The AMP and APP lamps can show MIDI traffic, the connection or USB power.</p>
         </div>
       </li>
       <li>
@@ -279,7 +292,7 @@
       </li>
       <li>
         <h3>Map it in your DAW</h3>
-        <p>Pick Flintstep (Spark Control X) as a MIDI input and use MIDI learn, or change the messages in Flintstep to match what your DAW expects.</p>
+        <p>Pick Flintstep as a MIDI input and use MIDI learn, or change the messages in Flintstep to match what your DAW expects.</p>
       </li>
     </ol>
   </section>
@@ -288,7 +301,7 @@
   <section class="block get" id="get" aria-labelledby="get-title">
     <h2 id="get-title">Download</h2>
     <p class="req">macOS 12+ · Apple Silicon and Intel</p>
-    <p>You need a Spark Control X. Expression pedals are optional and need TRS cables.</p>
+    <p>You need a Spark Control X. The REACTOR Control should work too, since it's the same hardware, but nobody has tried one yet: if you do, please <a data-repo-path="/issues/new?template=pedal_compatibility.yml">report how it went</a>. Expression pedals are optional and need TRS cables.</p>
     <div class="actions">
       <a class="btn" data-repo-path="/releases/latest"><span class="btn-led" aria-hidden="true"></span>Download for macOS</a>
     </div>
@@ -303,7 +316,7 @@
 </main>
 
 <footer class="foot">
-  <p>Spark and Spark Control X are trademarks of Positive Grid. Flintstep is not affiliated with or endorsed by Positive Grid.</p>
+  <p>Spark, Spark Control X, REACTOR and REACTOR Control are trademarks of Positive Grid. Flintstep is not affiliated with or endorsed by Positive Grid.</p>
   <p><a data-repo-path="/blob/main/LICENSE">MIT License</a> · <a data-repo-path="">GitHub</a></p>
 </footer>
 

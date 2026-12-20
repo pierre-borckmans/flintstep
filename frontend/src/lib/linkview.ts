@@ -1,6 +1,8 @@
 import { PRODUCT_NAME } from "../product";
 import type { Colour, Config, PedalRef, Status } from "../types";
 import { LAMP_AMP, LAMP_APP } from "../types";
+import { pedalLabel } from "./pedalname";
+import { type OS, OS_NOW } from "./platform";
 
 // WHAT THE PEDAL VIEWER SAYS ABOUT THE LINK. Pure: a status (and the remembered pedal) in,
 // the overlay's words, rings and buttons out. LinkOverlay draws it.
@@ -32,7 +34,7 @@ export interface LinkView {
   /** Go's own words for what is happening now ("Not found, trying again in 4 s"), or ""
    *  when they would only repeat the title. */
   detail: string;
-  /** The remembered pedal's name, "" for "any Spark Control X". */
+  /** The remembered pedal's name, "" for "any pedal". */
   pedal: string;
   hint: string;
   actions: LinkAction[];
@@ -57,7 +59,11 @@ function news(detail: string): string {
   return /^(looking for|connecting to)\b/i.test(d) ? "" : d;
 }
 
-export function linkView(status: Status | null, remembered: PedalRef): LinkView {
+export function linkView(
+  status: Status | null,
+  remembered: PedalRef,
+  system: OS = OS_NOW,
+): LinkView {
   if (!status || status.state === "connected") return HIDDEN;
   const pedal = remembered.name || (remembered.address ? remembered.address : "");
   const scan: LinkAction = { id: "scan", label: "Scan for pedals", kind: "plain" };
@@ -66,7 +72,9 @@ export function linkView(status: Status | null, remembered: PedalRef): LinkView 
 
   switch (status.state) {
     case "searching": {
-      const title = "Looking for your Spark Control X…";
+      // Go's status names the remembered pedal (and its model) while it looks for it.
+      const what = known ? pedalLabel(status.name || remembered.name, status.model) : "your pedal";
+      const title = `Looking for ${what}…`;
       return {
         visible: true,
         tone: "searching",
@@ -74,12 +82,12 @@ export function linkView(status: Status | null, remembered: PedalRef): LinkView 
         title,
         detail: news(status.detail),
         pedal,
-        hint: "Turn the pedal on, and close the Spark app if it's connected.",
+        hint: "Turn the pedal on. If the Spark app or a REACTOR amp holds it, close or switch that off.",
         actions: known ? [scan, forget] : [scan],
       };
     }
     case "connecting": {
-      const name = status.name || remembered.name || "your Spark Control X";
+      const name = pedalLabel(status.name || remembered.name, status.model);
       const title = `Connecting to ${name}…`;
       return {
         visible: true,
@@ -102,8 +110,16 @@ export function linkView(status: Status | null, remembered: PedalRef): LinkView 
         title,
         detail: "",
         pedal,
-        hint: `${PRODUCT_NAME} reaches the pedal over Bluetooth. Turn it on, or allow ${PRODUCT_NAME} under Privacy & Security.`,
-        actions: [{ id: "bluetooth", label: "Open Bluetooth settings", kind: "primary" }],
+        // The Bluetooth settings link is macOS's (a System Settings pane). On Linux the
+        // detail line already says what to do (start bluetoothd, unblock rfkill...).
+        hint:
+          system === "mac"
+            ? `${PRODUCT_NAME} reaches the pedal over Bluetooth. Turn it on, or allow ${PRODUCT_NAME} under Privacy & Security.`
+            : `${PRODUCT_NAME} reaches the pedal over Bluetooth, through BlueZ.`,
+        actions:
+          system === "mac"
+            ? [{ id: "bluetooth", label: "Open Bluetooth settings", kind: "primary" }]
+            : [],
       };
     }
     default: {
@@ -131,7 +147,7 @@ export const SWEEP_MS = 760;
 /** How long each lamp stays lit (ms). */
 const SWEEP_LIT = 240;
 
-/** Each lamp's place across the face, 0 left to 1 right (Pedal.tsx's REF table): the
+/** Each lamp's place across the face, 0 left to 1 right (lib/sparkgeom's REF table): the
  *  columns I/III, II/IV, A/B and, between the last two, AMP and APP. */
 const SWEEP_AT: [number, number][] = [
   [0, 0],

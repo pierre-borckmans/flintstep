@@ -13,16 +13,17 @@ import { SwitchEditor, SwitchTabs } from "./components/SwitchEditor";
 import { readViewPreference, saveViewPreference } from "./lib/view";
 import { STORAGE_PREFIX } from "./product";
 import type { IndicatorIndex } from "./types";
-import { TabPanel, Tabs, useTabsId } from "./ui/Tabs";
+import { type TabDef, TabPanel, Tabs, useTabsId } from "./ui/Tabs";
 import { useBridge } from "./useBridge";
+import { useExpLive } from "./useExpLive";
 
 const SPLIT_KEY = `${STORAGE_PREFIX}viewer.split`;
 
 type Tab = "switches" | "expression" | "settings";
-const TABS: { id: Tab; label: string }[] = [
-  { id: "switches", label: "Switches" },
-  { id: "expression", label: "Expression" },
-  { id: "settings", label: "Settings" },
+const TABS: TabDef<Tab>[] = [
+  { id: "switches", label: "Switches", title: "What each footswitch, combo and lamp does" },
+  { id: "expression", label: "Expression", title: "Calibrate and map the two pedal inputs" },
+  { id: "settings", label: "Settings", title: "LEDs, timing, pedal, appearance and app" },
 ];
 
 const q = new URLSearchParams(window.location.search);
@@ -31,6 +32,7 @@ export default function App({ backend }: { backend: Backend }) {
   const bridge = useBridge(backend);
   const { state, config, apply } = bridge;
   const sim = useSimControls(backend, state);
+  const live = useExpLive(backend, state, config, bridge.applyAs);
   // What is selected on the canvas: a switch, an indicator lamp (Amp 0, App 1) or an
   // expression pedal, only ever one. `sel` remembers the last switch for the Switches
   // tab. ?sel=N|exp1|exp2 and ?lamp=amp|app open on one, for screenshots.
@@ -56,7 +58,15 @@ export default function App({ backend }: { backend: Backend }) {
   const status = state?.pedal ?? null;
   const [split, setSplit] = useState(() => readViewPreference(SPLIT_KEY, 72, 40, 82));
   const workspace = useRef<HTMLDivElement>(null);
-  const drag = useRef(false);
+  // The divider's split while it is being dragged, or null. Written straight to the
+  // column's CSS variable rather than state: re-rendering the whole app on every pointer
+  // move was most of what a divider drag cost. Committed to state when it lets go. The
+  // column's box is measured once, when the drag starts: only its rows change under it.
+  const drag = useRef<{ split: number; top: number; height: number } | null>(null);
+  const endDrag = () => {
+    if (drag.current) setSplit(drag.current.split);
+    drag.current = null;
+  };
   useEffect(() => saveViewPreference(SPLIT_KEY, split), [split]);
 
   // Browser dev only: replay ?demo=... edits once the history exists (see mock.ts).
@@ -140,21 +150,25 @@ export default function App({ backend }: { backend: Backend }) {
             title="Drag to resize · arrow keys to adjust · double-click to reset"
             onDoubleClick={() => setSplit(72)}
             onPointerDown={(e) => {
-              drag.current = true;
+              const rect = workspace.current?.getBoundingClientRect();
+              if (!rect) return;
+              drag.current = { split, top: rect.top, height: rect.height };
               e.currentTarget.setPointerCapture(e.pointerId);
             }}
             onPointerMove={(e) => {
-              if (!drag.current || !workspace.current) return;
-              const rect = workspace.current.getBoundingClientRect();
-              setSplit(Math.max(40, Math.min(82, ((e.clientY - rect.top) / rect.height) * 100)));
+              const col = workspace.current;
+              const d = drag.current;
+              if (!d || !col) return;
+              const next = Math.max(40, Math.min(82, ((e.clientY - d.top) / d.height) * 100));
+              d.split = next;
+              col.style.setProperty("--viewer-split", `${next}%`);
+              e.currentTarget.setAttribute("aria-valuenow", String(Math.round(next)));
             }}
             onPointerUp={(e) => {
-              drag.current = false;
+              endDrag();
               e.currentTarget.releasePointerCapture(e.pointerId);
             }}
-            onLostPointerCapture={() => {
-              drag.current = false;
-            }}
+            onLostPointerCapture={endDrag}
             onKeyDown={(e) => {
               if (e.key === "ArrowUp" || e.key === "ArrowDown") {
                 e.preventDefault();
@@ -172,7 +186,20 @@ export default function App({ backend }: { backend: Backend }) {
           >
             <span />
           </div>
-          <ActivityLog log={bridge.log} midi={state?.midi ?? null} />
+          <ActivityLog
+            log={bridge.log}
+            total={bridge.logTotal}
+            midi={state?.midi ?? null}
+            config={config}
+            onClear={bridge.clearLog}
+            onSelect={(t) =>
+              t.kind === "switch"
+                ? select(t.n)
+                : t.kind === "exp"
+                  ? selectExp(t.n)
+                  : selectIndicator(t.n)
+            }
+          />
         </div>
 
         <aside className="inspector" aria-label="Controller settings">
@@ -211,6 +238,7 @@ export default function App({ backend }: { backend: Backend }) {
                     apply={apply}
                     calibrate={bridge.calibrate}
                     sim={sim}
+                    live={live}
                   />
                 ) : (
                   <SettingsPanel

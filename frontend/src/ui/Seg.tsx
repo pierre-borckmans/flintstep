@@ -7,6 +7,8 @@ export interface SegOption<T extends string> {
   label: string;
   /** A few words under the label (the trigger modes). */
   hint?: string;
+  /** A tooltip, for an option whose label does not say enough by itself. */
+  title?: string;
 }
 
 /** Segmented control. The chosen segment is lit, never tinted: one lit thumb slides
@@ -18,6 +20,7 @@ export function Seg<T extends string>({
   className,
   size = "md",
   label,
+  fit = false,
 }: {
   options: SegOption<T>[];
   value: T;
@@ -25,6 +28,8 @@ export function Seg<T extends string>({
   className?: string;
   size?: "sm" | "md";
   label?: string;
+  /** Segments as wide as their labels (the rest shared out) instead of all equal. */
+  fit?: boolean;
 }) {
   const box = useRef<HTMLDivElement>(null);
   const thumb = useIndicator(box, '[aria-checked="true"]', [value, options.length]);
@@ -70,10 +75,12 @@ export function Seg<T extends string>({
             role="radio"
             aria-checked={on}
             data-value={o.value}
+            title={o.title}
             tabIndex={on || (index < 0 && o === options[0]) ? 0 : -1}
             onClick={() => onChange(o.value)}
             className={cx(
-              "flex min-w-0 flex-1 rounded-ui-sm font-semibold transition-[color,background-image] duration-(--dur) ease-(--ease) active:brightness-90",
+              fit ? "flex-auto" : "flex-1",
+              "flex min-w-0 rounded-ui-sm font-semibold transition-[color,background-image] duration-(--dur) ease-(--ease) active:brightness-90",
               o.hint
                 ? "flex-col items-center gap-0.5 px-1.5 py-1.5"
                 : cx(

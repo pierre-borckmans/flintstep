@@ -15,8 +15,12 @@ Biome, vitest, golangci-lint v2.
 `frontend/src/product.ts`; both have a test that fails when they disagree with it.
 
 - App / product: **Flintstep** (bundle id `com.silversol.flintstep`)
-- Virtual MIDI source: **Flintstep (Spark Control X)**
-- Virtual MIDI destination (LED feedback): **Flintstep LEDs (Spark Control X)**
+- Virtual MIDI source: **Flintstep**
+- Virtual MIDI destination (LED feedback): **Flintstep LEDs**
+- The port names never carry the pedal's model: they stay the same whichever pedal is
+  connected, so DAW mappings survive a change of pedal. The model shows in the app.
+  (Until the REACTOR Control was added they were "Flintstep (Spark Control X)" and
+  "Flintstep LEDs (Spark Control X)"; never in a public release.)
 - Data dir: `~/Library/Application Support/Flintstep/` (library.json, prefs.json, app.log, ble-trace.log;
   config.json from before presets is kept as a backup and no longer written)
 - Before the rename the app was **SparkX MIDI** (`com.silversol.sparkxmidi`, data dir
@@ -29,8 +33,24 @@ The pedal protocol, adapted from the author's earlier BEAM Mini controller proje
 `ParseMsg`, `Msg`/`Msg*` kinds, the info requests (`PowerRequest` is `11 00 00 00`, answered by
 `MsgPower` with Value 1 on USB power, 0 on battery), `LampMessages`, `LampSet`, `Colour{R,G,B}`,
 `ExpScale`, `Status` (with `Powered bool` json "powered"), `NewStatus()`, `NoBattery`, `Switches`=6, `SwitchNames`,
-`Lamps`=8, `LampAmp`=6, `LampApp`=7, `ExpInputs`=2, GATT UUID constants, `IsName`.
+`Lamps`=8, `LampAmp`=6, `LampApp`=7, `ExpInputs`=2, GATT UUID constants.
 Never add a builder for command types 03/07/0a/0e/13.
+
+The model registry (models.go):
+
+```go
+type Model struct { ID, DisplayName string; NamePrefixes []string }
+type ModelInfo struct { ID string `json:"id"`; Name string `json:"name"` } // Model.Info(), for the UI
+var SparkControlX  // "spark-control-x", "Spark Control X", prefix "SparkX"
+var ReactorControl // "reactor-control", "REACTOR Control", prefixes guessed (PROTOCOL-NOTES.md); never bare "REACTOR"
+var Compatible     // "compatible", "compatible AirTurn-based pedal", no prefixes: only by services, after connecting
+var Models = []Model{SparkControlX, ReactorControl}
+func ModelForName(name string) (Model, bool) // prefix match, case-insensitive, trimmed
+func IsName(name string) bool                // a known model's name
+func ModelByID(id string) (Model, bool)
+const CommandServiceUUID = "0000ffc8-0000-1000-8000-00805f9b34fb"
+func HasServices(uuids []string) bool        // switch service AND FFC8; the switch service alone (AirTurn BT500S) is not a pedal
+```
 
 ## internal/mapping (pure)
 
@@ -66,14 +86,22 @@ type ExpConfig struct {
     Min     int  `json:"min"`    // raw value at the heel, 0..65535
     Max     int  `json:"max"`    // raw value at the toe; may be below Min, never equal to it
     Invert  bool `json:"invert"` // the user's own flip, on top of heel=0 toe=127
+    Curve   ExpCurve   `json:"curve"`
     Trigger ExpTrigger `json:"trigger"`
 }
+
+type CurveKind string // "linear" | "gentle" | "fast" | "s" | "custom"
+type ExpCurve struct {
+    Kind   CurveKind `json:"kind"`
+    Amount float64   `json:"amount"` // custom only, -1..1: 0 linear, >0 gentle, <0 fast
+}
+func (c ExpCurve) Apply(t float64) float64 // travel 0..1 -> output 0..1 (curve.go)
 
 type TriggerMode string // "off" | "engage" | "toe"
 type ExpTrigger struct {
     Mode       TriggerMode `json:"mode"`
     Action     Action      `json:"action"`     // press half on engaging, release half on letting go
-    Threshold  int         `json:"threshold"`  // percent of the calibrated travel, 1..99
+    Threshold  int         `json:"threshold"`  // percent of the curved travel (the CC), 1..99
     OffDelayMS int         `json:"offDelayMs"` // engage only, 0..2000
 }
 
@@ -100,7 +128,7 @@ type PedalRef struct { Address string `json:"address"`; Name string `json:"name"
 
 func Default() Config        // the spec's table: switch n = CC 80+n momentary ch1, exp1 CC11, exp2 CC7, local LEDs,
                              // Amp = midiOut green (00,B0,50), App = connected indigo (40,20,FF),
-                             // exp n trigger off with CC 102+n momentary ch1 127, 4 %, 400 ms
+                             // exp n linear curve, trigger off with CC 102+n momentary ch1 127, 4 %, 400 ms
 func (c Config) Normalize() Config // clamps everything into range, fills zero values with defaults
 func (c Config) Validate() error   // human-readable error for the UI (e.g. "combo I + I uses the same switch twice")
 ```
@@ -109,19 +137,30 @@ Engine (not safe for concurrent use; the bridge serialises calls):
 
 ```go
 func NewEngine(cfg Config) *Engine
-func (e *Engine) SetConfig(cfg Config) [][]byte     // keeps toggle states where the switch is still a toggle;
+func (e *Engine) SetConfig(cfg Config) Outs         // keeps toggle states where the switch is still a toggle;
                                                     // returns the release of a trigger that must let go
-func (e *Engine) Switch(ed sparkx.Edge, at time.Time) [][]byte // MIDI to send now
-func (e *Engine) Tick(at time.Time) [][]byte        // long-press / combo / trigger off-delay timers; every ~10ms while pending
+func (e *Engine) Switch(ed sparkx.Edge, at time.Time) Outs // MIDI to send now
+func (e *Engine) Tick(at time.Time) Outs            // long-press / combo / trigger off-delay timers; every ~10ms while pending
 func (e *Engine) Pending() bool                     // whether Tick has work
-func (e *Engine) Exp(n, raw int, at time.Time) [][]byte // calibrated + inverted + hysteresis -> CC, plus the
+func (e *Engine) Exp(n, raw int, at time.Time) Outs // calibrated + inverted + curve + hysteresis -> CC, plus the
                                                     // trigger's press (before the CC) or release (after it)
-func (e *Engine) ExpRelease(n int) [][]byte         // input n lost its cable: its trigger lets go, next value resent
+func (e *Engine) ExpRelease(n int) Outs             // input n lost its cable: its trigger lets go, next value resent
 func (e *Engine) ExpTriggers() [2]bool              // engaged now: held, or on for a CC toggle action
 func (e *Engine) Feedback(msg []byte) bool          // MIDI from the LED destination; true if Lamps() changed
 func (e *Engine) Lamps() [6]sparkx.Colour           // what the six switch lamps should show now (brightness applied)
-func (e *Engine) Reset() [][]byte                   // pedal disconnected: forget held/pending, keep toggles;
+func (e *Engine) Reset() Outs                       // pedal disconnected: forget held/pending, keep toggles;
                                                     // returns the release half of anything still sounding
+
+// Every message says what produced it (origin.go), for the activity log.
+type Outs []Out                     // in send order; Outs.Msgs() is the bare [][]byte (nil when empty)
+type Out struct { Msg []byte; Src Origin }
+type Origin struct { Source Source; Index int; Pair [2]int; Of Source }
+// Source: "switch" (Tap, both halves; a short press of a switch with a Long is its Tap)
+//         "long" | "combo" (Index = its index in Combos, Pair = its A, B) | "exp" (the CC)
+//         "trigger" (press and release, also a let-go from SetConfig or an off delay)
+//         "release": forced by Reset or ExpRelease; Of = what it lets go of, Index/Pair are that thing's
+//         "feedback": the bridge's, for MIDI in (Index -1)
+// Index: switch 0..5, exp input 0..1, combo index; -1 for none.
 
 type IndicatorState struct { Connected, Powered, Out, In bool } // Out/In: a flash is lit
 func IndicatorLamps(cfg Config, st IndicatorState) [2]sparkx.Colour // Amp, App; brightness applied
@@ -146,8 +185,23 @@ Behaviour:
   Min == Max on an enabled input is a Validate error (0/0 is "not calibrated" and
   Normalize makes it 0..65535); the engine treats one-point calibration as the whole jack.
   Scaled to 0..127 with the same hysteresis idea as sparkx.ExpScale.
+- Exp response curve: applied to the calibrated, inverted travel t in 0..1, before the
+  hysteresis and the quantising to 0..127, so a resting pedal does not flicker on a
+  steep part and the trigger sees the same number the DAW gets. Every curve is strictly
+  increasing with f(0) = 0 and f(1) = 1 exactly. With E(t, k) = (e^(k·t) - 1) / (e^k - 1)
+  (E(t, 0) = t): linear t; gentle E(t, 3) (half the travel is 23 of 127, fine at the
+  heel); fast E(t, -3) = 1 - gentle(1 - t); s 0.4·t + 0.6·(3t² - 2t³) (symmetric, fine at
+  both ends, slope 0.4 there); custom E(t, 5·Amount), so Amount 0.6 is gentle and -0.6
+  fast. Normalize: no kind (files before version 4) or an unknown one -> linear; Amount
+  clamped to -1..1, NaN -> 0, kept on the other kinds so Custom comes back as left.
+  Validate: an unknown non-empty kind is "expression N: unknown response curve \"x\""
+  (only reachable before Normalize; the frontend's validate() checks it too).
+  frontend/src/lib/exp.ts mirrors the maths; frontend/src/lib/curves.golden.json, written
+  by internal/mapping/curve_test.go (UPDATE_GOLDEN=1), pins both to the same numbers, and
+  default.golden.json does the same for Default() against defaultConfig().
 - Exp trigger (a toe switch faked from the position, since the jack reads one value):
-  measured on the same calibrated, inverted travel as the CC, in percent. "engage":
+  measured on the same calibrated, inverted, curved travel as the CC, in percent (50 %
+  is CC 64 whatever the curve). "engage":
   press on reaching Threshold (default 4), release once under Threshold - 3 for
   OffDelayMS (default 400; rising back to Threshold inside the delay cancels it).
   "toe": press on reaching Threshold (default 96), release under Threshold - 3. The
@@ -170,9 +224,10 @@ Behaviour:
 - Indicators (the Amp and App lamps): "connected" is lit while the bridge holds the pedal,
   "midiOut" flashes on each message sent, "midiIn" on each message to the LED destination,
   "usb" is lit on USB power, "on" always, "off" never. Normalize turns an unknown mode into
-  that lamp's default mode and a black colour into its default colour. ConfigVersion is 3:
+  that lamp's default mode and a black colour into its default colour. ConfigVersion is 4:
   a version 1 file has no "indicators" and so gets the defaults; a version 2 file has no
-  "trigger" on its inputs and so gets them off.
+  "trigger" on its inputs and so gets them off; a version 3 file has no "curve" and so
+  gets linear.
 
 ## internal/store
 
@@ -250,7 +305,14 @@ the write worked.
   config.json (only Config's keys allowed, named after the file); the config is normalized,
   must Validate, and loses its pedal.
 
-## internal/ble (macOS CoreBluetooth via tinygo.org/x/bluetooth v0.16 + cbgo)
+## Platform seams
+
+Everything that depends on the OS is listed in `internal/platform` (package doc), with a
+compile-time test pinning each seam's signatures. docs/PORTING.md has the Linux port's
+notes and the Windows plan. macOS is the reference; Linux is experimental and
+hardware-untested; other OSes build with stubs.
+
+## internal/ble (tinygo.org/x/bluetooth v0.16: CoreBluetooth + cbgo on macOS, BlueZ + godbus on Linux)
 
 ```go
 type State string // "off" (bluetooth off/unauthorised) | "idle" | "searching" | "connecting" | "connected"
@@ -272,13 +334,13 @@ type Handlers struct {
     Status func(Status)            // whenever it changes, at most every 50 ms
 }
 
-type Target struct { Address, Name string } // mapping.PedalRef at the ble boundary (ble does not import mapping); empty Address = first SparkX found
+type Target struct { Address, Name string } // mapping.PedalRef at the ble boundary (ble does not import mapping); empty Address = first known model found
 
 func NewManager(h Handlers, tracePath string) *Manager // tracePath "" = no trace
 func (m *Manager) Start(target Target)     // keeps the pedal connected: reconnects forever with backoff (1s..15s)
 func (m *Manager) SetTarget(target Target) // lets go of a pedal that is not the new target and connects to it
 func (m *Manager) Stop()                         // lamps dark, disconnect, stop reconnecting
-func (m *Manager) Scan(timeout time.Duration) ([]Device, error) // Spark Control X pedals in range or held by macOS
+func (m *Manager) Scan(timeout time.Duration) ([]Device, error) // pedals in range or held by the system, unverified ones too
 func (m *Manager) SetLamps(l [8]sparkx.Colour)   // all eight: six switches, Amp (6), App (7); only changed lamps are written
 func (m *Manager) Status() Status
 func (m *Manager) OnConnected(fn func(Device))   // called after each successful connect to the target of the moment
@@ -286,9 +348,27 @@ func (m *Manager) OnConnected(fn func(Device))   // called after each successful
                                                  // target was replaced by SetTarget while it was dialling
 ```
 
-Finding a pedal: remembered address by identifier -> a SparkX the Mac already holds
-(retrieveConnectedPeripheralsWithServices on the switch service 7BDB8DC0... or the BLE-MIDI
-service) -> scan for a name starting "SparkX". All eight lamps are the caller's (the bridge
+`Device` carries `Model sparkx.ModelInfo` (json "model") and `Verified bool` (json
+"verified"); `Status` carries `Model` too: the connected pedal's, or the remembered one's
+by its name, zero when none is remembered. `ble.Label(name, model)` is how the app names a
+pedal in a sentence ("Connected to REACTOR Control"; "your pedal" with nothing to go on).
+
+Recognising a pedal: a known model's name (`sparkx.ModelForName`), or, after connecting,
+the switch service AND FFC8 (setup fails with errIncompatible otherwise, and that address
+is not picked by name again this session). Without being asked the Manager only picks a
+known model's name, the remembered address, or for a remembered pedal that moved, its
+exact name with the switch service advertised. It never picks an unverified device. Scan
+also lists devices that advertise the switch or the BLE-MIDI service under unknown names,
+`Verified` false, for the user to choose.
+
+Finding a pedal: remembered address by identifier -> a known pedal the Mac already holds
+(retrieveConnectedPeripheralsWithServices on the switch service 7BDB8DC0..., the BLE-MIDI
+service and FFC8, each asked on its own so a held device comes with its services) -> scan
+for a known model's name. On Linux the address is a MAC address, "held"
+means a BlueZ Device1 with Connected=true offering the switch or BLE-MIDI service (its UUIDs kept for the services check), a dial only reaches a
+device BlueZ already knows (seen in a scan or paired), drops come from watching Connected
+on D-Bus, and a pedal connected before Flintstep dialled stays connected when it lets go.
+Addresses are per OS: a remembered pedal from macOS is found on Linux by name. All eight lamps are the caller's (the bridge
 decides Amp and App too); the manager writes them on connect, rewrites them every 3 s, and
 darkens them all on a hang-up. Writes on FFC9 go through one writer goroutine. On connect it
 asks firmware, profile, battery, cables and power (0x11); battery and power again every 15 s.
@@ -296,7 +376,7 @@ USB power also comes from characteristic 90D9A098-… (service 6FACFE71-…), su
 the pedal has it; Powered follows whichever spoke last. Trace every RX/TX
 except the exp stream to ble-trace.log (rotlog, 4 MB) when a trace path is set.
 
-## internal/coremidi (cgo, darwin; stub elsewhere returning ErrUnsupported)
+## internal/coremidi (cgo: CoreMIDI on darwin, ALSA sequencer on linux; stub elsewhere returning ErrUnsupported)
 
 ```go
 var ErrUnsupported = errors.New("coremidi: not available on this platform")
@@ -307,16 +387,23 @@ func (v *Virtual) Close()
 ```
 onDest receives complete messages (parse running status, drop sysex/realtime) on a goroutine.
 The source keeps a stable kMIDIPropertyUniqueID across launches (persist one derived from a
-hash of the name), so DAW mappings survive a restart.
+hash of the name), so DAW mappings survive a restart. On Linux the two endpoints are ports of
+one ALSA sequencer client named after the app (READ|SUBS_READ source, WRITE|SUBS_WRITE LED
+port); ALSA has no unique ID, applications find them again by name. NewVirtual's error says
+how to fix a missing /dev/snd/seq or a permission problem.
 
-## internal/tray (cgo, darwin; no-op stub elsewhere)
+## internal/tray (cgo NSStatusItem on darwin, StatusNotifierItem via fyne.io/systray on linux; no-op stub elsewhere)
 
 ```go
 type Item struct { ID, Title string; Disabled, Separator, Checked bool }
 func Start(templateIconPNG []byte, onClick func(id string)) // call once NSApp exists (Wails OnStartup); dispatches to main queue
 func SetMenu(items []Item)
 func SetTooltip(s string)
+func Available(wait time.Duration) bool // a tray host exists (always on darwin; on linux a StatusNotifierWatcher, waiting up to wait)
 ```
+On Linux the template icon is ignored (the colour app icon is used), unchecked items are
+plain items, and a left click on the icon opens the window. package main makes the window's
+close button quit when Available is false, since a hidden window could not come back.
 The bridge decides the items (status line, battery, "Open Flintstep…", "Launch at Login", "Quit Flintstep").
 
 ## internal/loginitem
@@ -325,7 +412,12 @@ The bridge decides the items (status line, battery, "Open Flintstep…", "Launch
 func Enabled() bool
 func Set(on bool) error // ~/Library/LaunchAgents/com.silversol.flintstep.plist, runs the current executable with --hidden
 func MigrateLegacy() (found bool, err error) // an old com.silversol.sparkxmidi.plist -> Set(true), then delete the old one
+func Render(exe string) []byte               // the plist (darwin) or the .desktop entry (linux)
 ```
+On Linux: `~/.config/autostart/flintstep.desktop` (`$XDG_CONFIG_HOME` respected), `Exec`
+quoted per the Desktop Entry spec, running `$APPIMAGE` when started from an AppImage;
+Enabled ignores an entry with `Hidden=true` or `X-GNOME-Autostart-enabled=false`;
+MigrateLegacy does nothing.
 
 The app calls MigrateLegacy on every startup; with no old agent it does nothing. The old
 agent only exists while "launch at login" was on, so finding one means turning it on under
@@ -339,8 +431,14 @@ destination back, drives Manager.SetLamps, emits UI events. Interfaces so it is 
 ```go
 type Pedal interface { SetLamps([8]sparkx.Colour); Status() ble.Status } // the app owns Start/SetTarget/Stop
 type MIDIOut interface { Send([]byte) error }
-type Activity struct { Dir string `json:"dir"`; Bytes []int `json:"bytes"`; Label string `json:"label"`; At int64 `json:"at"` } // "out" | "in"
-type Options struct { OnActivity func(Activity); OnStatus func(ble.Status); OnTrigger func([2]bool); OnSim func(); Now func() time.Time }
+type Activity struct {
+  Dir string `json:"dir"` // "out" | "in"
+  Bytes []int `json:"bytes"`; Label string `json:"label"`; At int64 `json:"at"`
+  Source string `json:"source"` // mapping.Origin: switch | long | combo | exp | trigger | release (out), feedback (in)
+  Index int `json:"index"`; Pair [2]int `json:"pair"`; Of string `json:"of,omitempty"` // as in mapping.Origin
+}
+type Options struct { OnActivity func(Activity); OnStatus func(ble.Status); OnTrigger func([2]bool); OnSim func();
+                      OnRaw func(n, raw int); OnWiden func(n, lo, hi int); Now func() time.Time }
 func (b *Bridge) ExpTriggers() [2]bool // Engine.ExpTriggers under the bridge's lock
 
 // Simulated expression pedals (sim.go): test the whole exp path without one.
@@ -371,6 +469,45 @@ simulated value is fed again, so a new calibration shows on a parked pedal. Work
 with the pedal disconnected too. Never persisted: off at launch. OnSim is called (no
 lock held) on every on/off/sweep change and each value fed.
 
+Calibration by sweeping (capture.go). Every raw value goes through expStep, real or
+simulated, and a running sweep keeps them all there: the 20 Hz state stream coalesces and
+would miss a quick flick to the toe.
+
+```go
+func (b *Bridge) StartExpSweep(n int) error              // needs a cable (a simulated one counts); seeds with the
+                                                         // resting raw value; starting again starts over
+func (b *Bridge) FinishExpSweep(n int) (SweepResult, error) // ends it; ErrSweepTooSmall keeps it running; saves nothing
+func (b *Bridge) CancelExpSweep(n int) error
+func (b *Bridge) ExpCaptures() [2]Capture
+func SweepCalibration(low, high int) (SweepResult, error) // heel = low + 1 % span, toe = high - 1 % span; span < 4000 refused
+type Capture struct { On bool; Low, High, RawLow, RawHigh, Samples, Reversals int; Ready bool;
+                      StartedAt, MovedAt, ExtremeAt int64 } // json camelCase, times unix ms
+type SweepResult struct { Low, High, Heel, Toe int }
+```
+
+Low and High are the plain lowest and highest values seen (no glitch filter: a real pedal's
+heel is often a single sample). A reversal is going back 15 % of the span
+from the run's furthest point once the span is MinSweepSpan (4000) wide. Ready = robust span
+>= 4000 and (a reversal or 70 % of the jack). MovedAt moves on a change over 1.5 % of the span
+(at least 300), so a resting foot's jitter is "at rest". The UI ends a sweep (lib/sweep.ts):
+Ready and still for SweepRest (1.2 s), or at SweepTimeout (15 s) with whatever is enough,
+otherwise it cancels with ErrSweepTooSmall's words. Heel is always the low end and toe the
+high end; Invert is untouched.
+
+After a sweep the UI may suggest a curve (lib/curve.ts taperHint), using the raw trace's
+samples since the sweep started: the moving time (steps under 250 ms apart with a new value)
+spent in the lower and upper half of the calibrated travel. A foot rocks evenly enough
+that a linear pot splits it about 1:1; 1.6:1 or more says the reading races through the
+short half, and the suggestion is Gentle start for a fast heel (Fast start if inverted),
+shown only while the curve is linear, applied only by the user's click.
+
+Learning the range (widen.go): with a calibrated input and no sweep on it, a value past the
+low or high end by more than the 1 % margin is noted; 3 of them within 3 s of each other
+propose (Options.OnWiden(n, lo, hi)) that end at the second furthest value, the margin back
+inside. Never narrower; proposals build on each other until the next Apply, which starts over
+from the applied calibration. Nothing is applied by the bridge. Options.OnRaw(n, raw) sees
+every value expStep feeds, inside the step.
+
 ## Wails bindings (package main, `App`), what the frontend calls
 
 ```ts
@@ -389,6 +526,11 @@ CalibrateExp(n: number, edge: "min" | "max"): Promise<Config> // stores the inpu
 SimulateExp(n: number, on: boolean): Promise<void>  // Bridge.SimulateExp; not saved
 SetSimExp(n: number, fraction: number): Promise<void> // Bridge.SetSimExp
 SimSweep(n: number, on: boolean): Promise<void>     // Bridge.SimSweep
+StartExpSweep(n: number): Promise<void>             // Bridge.StartExpSweep
+FinishExpSweep(n: number): Promise<SweepResult>     // Bridge.FinishExpSweep; saves nothing: the UI applies heel/toe
+                                                    // as one edit ("Exp N · calibrated by sweeping")
+CancelExpSweep(n: number): Promise<void>
+WatchExpRaw(on: boolean): Promise<void>             // the "expraw" event runs while on
 SetLaunchAtLogin(on: boolean): Promise<void>
 RevealLogs(): Promise<void>
 SetTheme(mode: "system" | "dark" | "light"): Promise<void> // native window appearance + background,
@@ -424,6 +566,7 @@ type State = {
   expSim: [boolean, boolean]     // each input simulated now (Bridge.ExpSim); pedal is Bridge.Status,
                                  // so a simulated jack shows cables[n] true and its expRaw[n]
   expSweep: [boolean, boolean]   // each simulated input sweeping (Bridge.ExpSweep)
+  expCapture: [Capture, Capture] // each input's calibration sweep (Bridge.ExpCaptures)
 }
 ```
 
@@ -452,4 +595,9 @@ pedal's status (connected, powered) and two flash timers: a MIDI flash stays lit
 the last message (each message extends it), timed on the bridge's injected clock and ended by
 its tick loop, so a burst is two lamp updates (on, off), diffed like every lamp.
 
-Events (Wails `EventsOn`): `"state"` -> State (throttled ~20/s), `"activity"` -> Activity.
+Events (Wails `EventsOn`): `"state"` -> State (throttled ~20/s), `"activity"` -> Activity,
+`"expraw"` -> `{ samples: [{t, v}[], {t, v}[]] }` (every raw value per input since the last
+event, t unix ms, at most every 16 ms, only while WatchExpRaw is on; the Expression cards' live
+traces), `"expwiden"` -> `{ n, low, high }` (Options.OnWiden; the UI widens the calibration
+if that input's "Learn range" is on, a localStorage setting `flintstep.expLearn`, default on,
+as one history entry per burst, "Exp N · range widened").

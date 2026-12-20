@@ -43,6 +43,15 @@ type Activity struct {
 	Bytes []int  `json:"bytes"`
 	Label string `json:"label"`
 	At    int64  `json:"at"` // unix ms
+	// Where it came from (mapping.Origin): "switch" | "long" | "combo" | "exp" |
+	// "trigger" | "release" for out, "feedback" for in.
+	Source string `json:"source"`
+	// Index is the switch (0..5), expression input (0..1) or combo; -1 for none.
+	Index int `json:"index"`
+	// Pair is a combo's two switches.
+	Pair [2]int `json:"pair"`
+	// Of is what a "release" lets go of: "switch" | "long" | "combo" | "trigger".
+	Of string `json:"of,omitempty"`
 }
 
 // tickEvery is how often pending long presses and combos are checked. A long press
@@ -76,15 +85,19 @@ type Bridge struct {
 
 	trig [sparkx.ExpInputs]bool // the expression triggers engaged, as last reported
 
-	sim     [sparkx.ExpInputs]simInput // the simulated expression pedals (sim.go)
-	simLoop bool                       // the sim loop is running
-	isDone  bool                       // Close was called
+	sim     [sparkx.ExpInputs]simInput   // the simulated expression pedals (sim.go)
+	simLoop bool                         // the sim loop is running
+	capt    [sparkx.ExpInputs]capture    // calibration sweeps (capture.go)
+	wid     [sparkx.ExpInputs]widenState // learning the range (widen.go)
+	isDone  bool                         // Close was called
 
 	now        func() time.Time
 	onActivity func(Activity)
 	onStatus   func(ble.Status)
 	onTrigger  func([sparkx.ExpInputs]bool)
 	onSim      func()
+	onRaw      func(n, raw int)
+	onWiden    func(n, lo, hi int)
 
 	ticking bool
 	stop    chan struct{}
@@ -103,6 +116,12 @@ type Options struct {
 	// OnSim is called, with no lock held, when a simulated expression pedal turns on or
 	// off or its value reaches the engine: what Status and ExpSim report changed.
 	OnSim func()
+	// OnRaw is called with every raw expression value that reaches the engine, real or
+	// simulated, inside the step that feeds it: it must not call back into the bridge.
+	OnRaw func(n, raw int)
+	// OnWiden proposes a wider calibrated range lo..hi for input n (widen.go), from
+	// inside a step like OnRaw. Nothing is applied: that is the caller's choice.
+	OnWiden func(n, lo, hi int)
 	// Now is the clock; nil is time.Now. Tests set it.
 	Now func() time.Time
 }
@@ -123,7 +142,11 @@ func New(cfg mapping.Config, out MIDIOut, o Options) *Bridge {
 		onStatus:   o.OnStatus,
 		onTrigger:  o.OnTrigger,
 		onSim:      o.OnSim,
+		onRaw:      o.OnRaw,
+		onWiden:    o.OnWiden,
 		sim:        newSims(),
+		capt:       newCaptures(),
+		wid:        newWidens(),
 		stop:       make(chan struct{}),
 	}
 }
@@ -172,6 +195,7 @@ func (b *Bridge) Apply(cfg mapping.Config) (mapping.Config, error) {
 	b.mu.Lock()
 	b.cfg = cfg
 	releases := b.eng.SetConfig(cfg)
+	b.wid = newWidens() // proposals are measured from the new calibration
 	b.simRepushLocked() // a new calibration applies to a parked simulated pedal at once
 	b.mu.Unlock()
 	b.send(releases)
@@ -229,12 +253,20 @@ func (b *Bridge) onExp(n, raw int) {
 // values and simulated ones go the same way. The caller holds step.
 func (b *Bridge) expStep(n, raw int) {
 	b.mu.Lock()
+	b.recordLocked(n, raw)
+	lo, hi, widen := b.widenLocked(n, raw)
 	msgs := b.eng.Exp(n, raw, b.now())
 	pending := b.eng.Pending()
 	b.mu.Unlock()
 	if len(msgs) > 0 {
 		b.send(msgs)
 		b.syncLamps()
+	}
+	if b.onRaw != nil {
+		b.onRaw(n, raw)
+	}
+	if widen && b.onWiden != nil {
+		b.onWiden(n, lo, hi)
 	}
 	b.syncTriggers()
 	if pending {
@@ -260,7 +292,7 @@ func (b *Bridge) onPedalStatus(st ble.Status) {
 		// A jack without a cable lets go of its trigger: a pedal pulled out mid-sweep
 		// must not leave the effect it engaged stuck on. A simulated jack has a cable as
 		// far as the engine knows; a real cable in it ends the simulation.
-		var releases [][]byte
+		var releases mapping.Outs
 		b.mu.Lock()
 		for n, in := range st.Cables {
 			switch {
@@ -296,7 +328,7 @@ func (b *Bridge) Feedback(msg []byte) {
 	b.eng.Feedback(msg)
 	b.inUntil = b.now().Add(flashFor)
 	b.mu.Unlock()
-	b.activity("in", msg)
+	b.activity("in", msg, mapping.Origin{Source: mapping.SrcFeedback, Index: -1})
 	b.syncLamps()
 	b.startTicking()
 }
@@ -364,7 +396,7 @@ func (b *Bridge) startTicking() {
 	}()
 }
 
-func (b *Bridge) send(msgs [][]byte) {
+func (b *Bridge) send(msgs mapping.Outs) {
 	if len(msgs) == 0 {
 		return
 	}
@@ -374,14 +406,14 @@ func (b *Bridge) send(msgs [][]byte) {
 	b.mu.Unlock()
 	for _, m := range msgs {
 		if out != nil {
-			_ = out.Send(m)
+			_ = out.Send(m.Msg)
 		}
-		b.activity("out", m)
+		b.activity("out", m.Msg, m.Src)
 	}
 	b.startTicking()
 }
 
-func (b *Bridge) activity(dir string, msg []byte) {
+func (b *Bridge) activity(dir string, msg []byte, src mapping.Origin) {
 	if b.onActivity == nil {
 		return
 	}
@@ -389,7 +421,10 @@ func (b *Bridge) activity(dir string, msg []byte) {
 	for i, c := range msg {
 		bs[i] = int(c)
 	}
-	b.onActivity(Activity{Dir: dir, Bytes: bs, Label: mapping.Describe(msg), At: b.now().UnixMilli()})
+	b.onActivity(Activity{
+		Dir: dir, Bytes: bs, Label: mapping.Describe(msg), At: b.now().UnixMilli(),
+		Source: string(src.Source), Index: src.Index, Pair: src.Pair, Of: string(src.Of),
+	})
 }
 
 // lampsLocked is what all eight lamps should show now.

@@ -5,7 +5,6 @@ import (
 	"errors"
 	"fmt"
 	"log"
-	"os/exec"
 	"path/filepath"
 	"strings"
 	"sync"
@@ -24,7 +23,8 @@ import (
 	"flintstep/internal/tray"
 )
 
-// Names other apps see.
+// Names other apps see. The MIDI ports are named after the app, not the pedal model, so
+// a DAW's mapping survives a switch from one model to the other.
 const (
 	midiClient = product.Name
 	midiSource = "Flintstep Raw"
@@ -61,6 +61,8 @@ type State struct {
 	ExpSim [2]bool `json:"expSim"`
 	// ExpSweep says which simulated inputs are sweeping heel to toe on their own.
 	ExpSweep [2]bool `json:"expSweep"`
+	// ExpCapture is each input's calibration sweep (bridge.Capture).
+	ExpCapture [2]bridge.Capture `json:"expCapture"`
 }
 
 // App is bound to the frontend: its exported methods are the UI's API.
@@ -78,6 +80,7 @@ type App struct {
 	mstate  MIDIState
 
 	dirty    chan struct{}
+	raw      *rawStream // raw expression values for the live trace (expraw.go)
 	stopOnce sync.Once
 	stop     chan struct{}
 
@@ -92,7 +95,7 @@ type App struct {
 }
 
 func NewApp() *App {
-	a := &App{dirty: make(chan struct{}, 1), stop: make(chan struct{})}
+	a := &App{dirty: make(chan struct{}, 1), stop: make(chan struct{}), raw: newRawStream()}
 	a.emitTo = func(name string, data any) { runtime.EventsEmit(a.ctx, name, data) }
 	a.dialogs = wailsDialogs{app: a}
 	a.prefs = store.DefaultPrefs()
@@ -150,6 +153,11 @@ func (a *App) startup(ctx context.Context) {
 		OnStatus:   func(ble.Status) { a.changed() },
 		OnTrigger:  func([2]bool) { a.changed() },
 		OnSim:      a.changed,
+		OnRaw: func(n, raw int) {
+			a.raw.add(n, raw)
+			a.changed() // a sweep's readout moves with every value
+		},
+		OnWiden: func(n, lo, hi int) { a.emit("expwiden", ExpWiden{N: n, Low: lo, High: hi}) },
 	})
 	v, err := coremidi.NewIACBridge(midiClient, midiSource, midiDest, a.bridge.Feedback)
 	if err != nil {
@@ -169,6 +177,7 @@ func (a *App) startup(ctx context.Context) {
 
 	tray.Start(tray.Icon, a.onTray)
 	go a.stateLoop()
+	go a.raw.loop(a.stop, a.emit)
 	a.changed()
 }
 
@@ -273,6 +282,7 @@ func (a *App) GetState() State {
 		ExpTrigger:    a.bridge.ExpTriggers(),
 		ExpSim:        a.bridge.ExpSim(),
 		ExpSweep:      a.bridge.ExpSweep(),
+		ExpCapture:    a.bridge.ExpCaptures(),
 	}
 }
 
@@ -328,7 +338,7 @@ func (a *App) ResetConfig() (mapping.Config, error) {
 	return a.bridge.Config(), nil
 }
 
-// Scan lists the Spark Control X pedals in range or already held by macOS.
+// Scan lists the pedals in range or already held by the system, unverified ones too.
 func (a *App) Scan() ([]ble.Device, error) {
 	ds, err := a.pedal.Scan(4 * time.Second)
 	if ds == nil {
@@ -342,7 +352,7 @@ func (a *App) ChoosePedal(address, name string) error {
 	return a.setPedal(mapping.PedalRef{Address: address, Name: name})
 }
 
-// ForgetPedal goes back to "the first Spark Control X found".
+// ForgetPedal goes back to "the first pedal of a known model found".
 func (a *App) ForgetPedal() error {
 	return a.setPedal(mapping.PedalRef{})
 }
@@ -417,9 +427,9 @@ func (a *App) SetLaunchAtLogin(on bool) error {
 	return loginitem.Set(on)
 }
 
-// RevealLogs shows app.log in Finder.
+// RevealLogs shows app.log in Finder (the file manager on Linux).
 func (a *App) RevealLogs() error {
-	return exec.Command("open", "-R", filepath.Join(a.dir, "app.log")).Run()
+	return revealFile(filepath.Join(a.dir, "app.log"))
 }
 
 // ---- menu bar ----
@@ -501,17 +511,16 @@ func batteryLine(p ble.Status) string {
 	return s
 }
 
+// statusLine is the menu's first line and the tooltip: the state, and the pedal by its
+// model ("Connected to REACTOR Control", "Looking for your pedal…").
 func statusLine(p ble.Status) string {
 	switch p.State {
 	case ble.StateConnected:
-		if p.Name != "" {
-			return "Connected to " + p.Name
-		}
-		return "Connected"
+		return "Connected to " + ble.Label(p.Name, p.Model)
 	case ble.StateConnecting:
-		return "Connecting…"
+		return "Connecting to " + ble.Label(p.Name, p.Model) + "…"
 	case ble.StateSearching:
-		return "Looking for the pedal…"
+		return "Looking for " + ble.Label(p.Name, p.Model) + "…"
 	case ble.StateOff:
 		if p.Detail != "" {
 			return p.Detail

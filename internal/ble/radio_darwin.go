@@ -26,21 +26,8 @@ import (
 // all three: enable runs until it succeeds once, the connect handler routes a drop to
 // the sink of the pedal at that address, and the Manager serialises scans (find.go).
 
-// midiService is the BLE-MIDI service, which the Spark Control X advertises too.
-const midiService = "03B80E5A-EDE8-4B33-A751-6CE34EC4C700"
-
-// batteryService and batteryLevelChar are the standard GATT Battery Service.
-const (
-	batteryService   uint16 = 0x180F
-	batteryLevelChar uint16 = 0x2A19
-)
-
-// powerService and powerChar push the USB power state: 01 on USB, 00 on battery
-// (docs/PROTOCOL-NOTES.md). Read + notify.
-const (
-	powerService = "6FACFE71-A4C3-4E80-BA5C-533928830727"
-	powerChar    = "90D9A098-9CD8-4A7A-B176-91FFE80909F2"
-)
+// The service UUIDs, the GATT setup and the FFC9 writes are gatt_tinygo.go's, shared with
+// the Linux radio.
 
 type cbRadio struct {
 	adapter *bluetooth.Adapter
@@ -103,7 +90,7 @@ func (r *cbRadio) held() ([]Device, error) {
 func (r *cbRadio) scan(ctx context.Context, timeout time.Duration, visit func(Device) bool) error {
 	return runScan(ctx, timeout, func(found func(Device)) error {
 		return r.adapter.Scan(func(_ *bluetooth.Adapter, res bluetooth.ScanResult) {
-			found(Device{Name: res.LocalName(), Address: res.Address.String(), RSSI: int(res.RSSI)})
+			found(Device{Name: res.LocalName(), Address: res.Address.String(), RSSI: int(res.RSSI), services: uuidStrings(res.ServiceUUIDs())})
 		})
 	}, r.adapter.StopScan, visit)
 }
@@ -168,7 +155,7 @@ func (r *cbRadio) dial(ctx context.Context, addr string, timeout time.Duration, 
 	}
 	key := a.String()
 	r.sinks.Store(key, s)
-	c := &cbConn{r: r, dev: dev, key: key, s: s}
+	c := &cbConn{r: r, dev: dev, key: key, s: s, g: pedalGATT{s: s}}
 	// Past this point a failure must hang up, or the pedal stays connected to us with
 	// nobody holding it.
 	if err := c.setup(); err != nil {
@@ -184,125 +171,13 @@ type cbConn struct {
 	dev bluetooth.Device
 	key string
 	s   sink
-	tx  bluetooth.DeviceCharacteristic
+	g   pedalGATT
 }
 
-// setup discovers the pedal's services and subscribes. From the BEAM Mini app's sparkx_ble.go.
-func (c *cbConn) setup() error {
-	swSvc, err := bluetooth.ParseUUID(sparkx.SwitchService)
-	if err != nil {
-		return err
-	}
-	swChar, err := bluetooth.ParseUUID(sparkx.SwitchChar)
-	if err != nil {
-		return err
-	}
-	cmdSvc := bluetooth.New16BitUUID(sparkx.CommandSvc)
-	pwrSvc, err := bluetooth.ParseUUID(powerService)
-	if err != nil {
-		return err
-	}
-	// One discovery for everything: tinygo clears its cache on each, so a second one
-	// later could cost the first its notifications. tinygo also fails the whole call
-	// when any asked-for service is missing, so findServices falls back to asking for
-	// every service and picking ours out: the battery and power services are optional.
-	svcs, opt, err := findServices(
-		[]bluetooth.UUID{swSvc, cmdSvc},
-		[]bluetooth.UUID{bluetooth.New16BitUUID(batteryService), pwrSvc},
-		c.dev.DiscoverServices,
-		bluetooth.DeviceService.UUID)
-	if err != nil {
-		return fmt.Errorf("discover Spark Control X services: %w", err)
-	}
-	battSvc, powerSvc := opt[0], opt[1]
-	sw, err := svcs[0].DiscoverCharacteristics([]bluetooth.UUID{swChar})
-	if err != nil || len(sw) == 0 {
-		return fmt.Errorf("discover the switch characteristic: %w", err)
-	}
-	cmd, err := svcs[1].DiscoverCharacteristics([]bluetooth.UUID{
-		bluetooth.New16BitUUID(sparkx.CommandTx), bluetooth.New16BitUUID(sparkx.CommandRx)})
-	if err != nil || len(cmd) < 2 {
-		return fmt.Errorf("discover the command characteristics: %w", err)
-	}
-	c.tx = cmd[0]
-	if err := sw[0].EnableNotifications(c.s.switches); err != nil {
-		return fmt.Errorf("enable switch notifications: %w", err)
-	}
-	if err := cmd[1].EnableNotifications(c.s.command); err != nil {
-		return fmt.Errorf("enable command notifications: %w", err)
-	}
-	// The optional characteristics one after the other: tinygo's characteristic
-	// discovery shares one channel per device, so two at once could swap answers.
-	go func() {
-		if battSvc != nil {
-			c.watchBattery(*battSvc)
-		}
-		if powerSvc != nil {
-			c.watchPower(*powerSvc)
-		}
-	}()
-	return nil
-}
+// setup discovers the pedal's services and subscribes (gatt_tinygo.go).
+func (c *cbConn) setup() error { return c.g.setup(c.dev) }
 
-// watchPower reads the USB power characteristic once and subscribes to its changes
-// (~1 s after the cable goes in or out). Any failure only means no reading from it: the
-// 0x11 request on FFC9 covers that.
-func (c *cbConn) watchPower(svc bluetooth.DeviceService) {
-	id, err := bluetooth.ParseUUID(powerChar)
-	if err != nil {
-		return
-	}
-	chars, err := svc.DiscoverCharacteristics([]bluetooth.UUID{id})
-	if err != nil || len(chars) == 0 {
-		log.Printf("ble: power service without its characteristic: %v", err)
-		return
-	}
-	ch := chars[0]
-	buf := make([]byte, 8)
-	if n, err := ch.Read(buf); err != nil {
-		log.Printf("ble: power read failed: %v", err)
-	} else if on, ok := usbPower(buf[:n]); ok {
-		c.s.power(on)
-	}
-	err = ch.EnableNotifications(func(v []byte) {
-		if on, ok := usbPower(v); ok {
-			c.s.power(on)
-		}
-	})
-	if err != nil {
-		log.Printf("ble: power notifications unavailable: %v", err)
-	}
-}
-
-// watchBattery reads the Battery Level once and subscribes to its changes. Any failure
-// only means no reading from it: the FFCA battery poll covers that.
-func (c *cbConn) watchBattery(svc bluetooth.DeviceService) {
-	chars, err := svc.DiscoverCharacteristics([]bluetooth.UUID{bluetooth.New16BitUUID(batteryLevelChar)})
-	if err != nil || len(chars) == 0 {
-		log.Printf("ble: battery service without a level: %v", err)
-		return
-	}
-	ch := chars[0]
-	buf := make([]byte, 8)
-	if n, err := ch.Read(buf); err != nil {
-		log.Printf("ble: battery read failed: %v", err)
-	} else if level, ok := batteryLevel(buf[:n]); ok {
-		c.s.battery(level)
-	}
-	err = ch.EnableNotifications(func(v []byte) {
-		if level, ok := batteryLevel(v); ok {
-			c.s.battery(level)
-		}
-	})
-	if err != nil {
-		log.Printf("ble: battery notifications unavailable: %v", err)
-	}
-}
-
-func (c *cbConn) write(b []byte) error {
-	_, err := c.tx.Write(b)
-	return err
-}
+func (c *cbConn) write(b []byte) error { return c.g.write(b) }
 
 // close hangs up. When macOS holds the pedal too, this only drops this app's claim.
 func (c *cbConn) close() {
@@ -365,7 +240,10 @@ func systemState() (cbgo.ManagerState, error) {
 	}
 }
 
-// systemPedals lists the Spark Control X pedals connected to this Mac now, by anyone.
+// systemPedals lists the devices connected to this Mac now, by anyone, that offer the
+// switch or the BLE-MIDI service. Each service is asked about on its own, FFC8 too, so
+// every device comes with the services it was found under: one with the switch and the
+// command service is a compatible pedal whatever its name (classify).
 func systemPedals() ([]Device, error) {
 	st, err := systemState()
 	if err != nil {
@@ -374,25 +252,35 @@ func systemPedals() ([]Device, error) {
 	if st != cbgo.ManagerStatePoweredOn {
 		return nil, errors.New("bluetooth is not powered on")
 	}
-	var uuids []cbgo.UUID
-	for _, s := range []string{sparkx.SwitchService, midiService} {
+	byID := map[string]*Device{}
+	var order []string
+	for _, s := range []string{sparkx.SwitchService, midiService, sparkx.CommandServiceUUID} {
 		u, err := cbgo.ParseUUID(s)
 		if err != nil {
 			return nil, err
 		}
-		uuids = append(uuids, u)
+		for _, p := range sysBT.cm.RetrieveConnectedPeripheralsWithServices([]cbgo.UUID{u}) {
+			// Through tinygo's UUID, so the address is spelled exactly as a scan spells it.
+			id, err := bluetooth.ParseUUID(p.Identifier().String())
+			if err != nil {
+				continue
+			}
+			k := id.String()
+			d, ok := byID[k]
+			if !ok {
+				if s == sparkx.CommandServiceUUID {
+					continue // FFC8 alone is not a reason to list it
+				}
+				d = &Device{Name: p.Name(), Address: k, System: true}
+				byID[k] = d
+				order = append(order, k)
+			}
+			d.services = append(d.services, strings.ToLower(s))
+		}
 	}
-	var out []Device
-	for _, p := range sysBT.cm.RetrieveConnectedPeripheralsWithServices(uuids) {
-		if !sparkx.IsName(p.Name()) {
-			continue
-		}
-		// Through tinygo's UUID, so the address is spelled exactly as a scan spells it.
-		id, err := bluetooth.ParseUUID(p.Identifier().String())
-		if err != nil {
-			continue
-		}
-		out = append(out, Device{Name: p.Name(), Address: id.String(), System: true})
+	out := make([]Device, 0, len(order))
+	for _, k := range order {
+		out = append(out, *byID[k])
 	}
 	return out, nil
 }

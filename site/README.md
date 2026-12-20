@@ -16,6 +16,9 @@ python3 -m http.server -d site 8765   # http://localhost:8765, ?theme=light|dark
   `&picker=open` and `&theme=light`), taken at 1180x820 and 2x. `app-*` is the whole
   window (PNG at 1x, WebP at 1760 wide); `presets-*` is the 680x280 region at (496, 0)
   of the `&picker=open` shot (PNG at 1x, WebP at 2x).
+  `curve-*` is the Response section of
+  `?still&state=connected&cables=11&exp=62,100&sel=exp1&tuning=open&trigger=off,off&curve=custom:0.3/0.08_0.6/0.35_0.85/0.8`
+  (326x329 at 1x PNG, WebP at 2x).
 
 ## Deploy on Railway
 
@@ -29,5 +32,8 @@ as a static site and serves it with Caddy, so no config file is needed:
 4. Optional: Settings > Build > Watch Paths: `/site/**`, so only changes to the site
    redeploy it. Without it, every push to main does.
 
-`.github/workflows/pages.yml` can also deploy this folder to GitHub Pages once the repo
-is public. Use one host for the domain, not both.
+The service is connected to `pierre-borckmans/flintstep` on `main`, with root directory
+`/site` and watch path `/site/**`.
+
+`.github/workflows/pages.yml` can deploy this folder to GitHub Pages instead: set the
+repository variable `PAGES_DEPLOY` to `true`. Use one host for the domain, not both.

@@ -439,6 +439,8 @@ select:not(:disabled) {
    negative margin cancels the parent's gap while closed, so nothing jumps at the end. */
 .collapsible {
   display: grid;
+  /* The column never grows past the parent, whatever the content's min width. */
+  grid-template-columns: minmax(0, 1fr);
   grid-template-rows: 0fr;
   margin-top: calc(-1 * var(--collapse-gap, 0px));
   opacity: 0;
@@ -459,6 +461,12 @@ select:not(:disabled) {
 /* While open and settled, let focus rings and popovers spill out. */
 .collapsible[data-settled="true"] > div {
   overflow: visible;
+}
+
+/* The response curve's live dot: follows the pedal like the meter's fill, no lag to
+   speak of. Reduced motion zeroes the transition with everything else. */
+.curve-dot {
+  transition: transform var(--dur-led) var(--ease-led);
 }
 
 /* Tab panel arriving: a short slide from the side it came from. */
@@ -630,6 +638,10 @@ input[type="range"]::-webkit-slider-thumb {
   border-bottom: 1px solid var(--color-edge);
   background: var(--color-chrome);
 }
+/* No traffic lights to clear off the Mac: the window manager draws the title bar. */
+:root:not([data-os="mac"]) .app-header {
+  padding-left: 20px;
+}
 .app-wordmark {
   font-size: 15px;
   font-weight: 650;
@@ -677,26 +689,62 @@ input[type="range"]::-webkit-slider-thumb {
   inset: 0;
   overflow: hidden;
 }
-/* What zooms: the fitted layout, scaled and moved from its top-left corner. */
-.viewer-zoom {
+/* The pedal canvas (canvas/Stage). SCREEN-SIZED AND FIXED: allocated once as large as
+   the screen, pinned to the viewer's top-left and clipped by the viewer. A window or
+   divider drag only moves the camera; the canvas element and its drawing buffer never
+   change size, because a WebGL canvas resized during a live window resize flickers in
+   WKWebView (even an empty one). Pixi sizes the element (autoDensity). */
+.viewer-canvas {
   position: absolute;
-  inset: 0;
-  display: grid;
-  place-items: center;
-  padding: 32px;
-  transform-origin: 0 0;
-}
-.pedal-viewer[data-zoomed] .viewer-stage {
-  cursor: grab;
+  top: 0;
+  left: 0;
+  display: block;
   touch-action: none;
 }
-.pedal-viewer[data-panning],
-.pedal-viewer[data-panning] * {
-  cursor: grabbing !important;
+/* The keyboard layer over the canvas: invisible buttons kept over the drawing by the
+   camera (a transform written by the rig, never a render). They take no pointer; the
+   canvas does its own hit testing. */
+.canvas-keys {
+  position: absolute;
+  left: 0;
+  top: 0;
+  transform-origin: 0 0;
+  pointer-events: none;
 }
-.viewer-object {
-  position: relative;
-  min-width: 0;
+.canvas-key {
+  position: absolute;
+  padding: 0;
+  border-radius: 10px;
+  outline: none;
+  pointer-events: none;
+}
+.canvas-key:focus-visible {
+  outline: 1px solid var(--lamp-key);
+  outline-offset: 2px;
+}
+/* "+ simulate" over an empty jack: there only while the pointer is on the viewer. */
+.exp-sim-hint {
+  position: absolute;
+  translate: -50% 0;
+  padding: 1px 5px;
+  border-radius: 3px;
+  font: 9px/12px var(--font-mono);
+  color: var(--color-faint);
+  white-space: nowrap;
+  pointer-events: auto;
+  opacity: 0;
+  transition:
+    opacity var(--dur-up) var(--ease-incand),
+    color var(--dur) var(--ease);
+}
+.pedal-viewer:hover .exp-sim-hint {
+  opacity: 0.75;
+}
+.exp-sim-hint:hover,
+.exp-sim-hint:focus-visible {
+  opacity: 1 !important;
+  color: var(--color-cold);
+  outline: none;
 }
 .viewer-divider {
   display: grid;
@@ -715,6 +763,23 @@ input[type="range"]::-webkit-slider-thumb {
 .viewer-divider:hover > span,
 .viewer-divider:focus-visible > span {
   background: var(--color-beam);
+}
+/* The header's save word: Saved, Saving… and Not saved stacked in one cell, so the slot
+   is always as wide as the widest and the lamp and buttons never move. The shown one
+   fades in; a fade, not a switch, because it is words, not a lamp. */
+.history-word {
+  display: grid;
+  white-space: nowrap;
+}
+.history-word > span {
+  grid-area: 1 / 1;
+  opacity: 0;
+  transition: opacity var(--dur-up) var(--ease);
+}
+.history-word[data-shown="saved"] > [data-word="saved"],
+.history-word[data-shown="saving"] > [data-word="saving"],
+.history-word[data-shown="fault"] > [data-word="fault"] {
+  opacity: 1;
 }
 .activity-panel {
   display: flex;
@@ -738,11 +803,174 @@ input[type="range"]::-webkit-slider-thumb {
   font: 10px var(--font-mono);
   color: var(--color-faint);
 }
+.activity-list {
+  min-height: 0;
+  flex: 1;
+  padding-bottom: 2px;
+}
+.activity-panel:focus {
+  outline: none;
+}
+/* One message per line, in columns: when · which way · what sent it · type · number ·
+   value · channel. The column titles above use the same grid, so they line up. The
+   channel column is as wide as "ch 16", so a row without one keeps the others still. */
+.act-grid {
+  display: grid;
+  grid-template-columns: 26px 11px 80px 34px 50px minmax(0, 1fr) 5ch;
+  align-items: center;
+  column-gap: 8px;
+  padding: 0 14px 0 10px;
+}
+/* The column titles: a kicker row that stays put while the messages scroll under it. */
+.act-head {
+  position: sticky;
+  top: 0;
+  z-index: 1;
+  height: 20px;
+  border-bottom: 1px solid var(--color-edge);
+  background: var(--color-chrome);
+  font: 600 9px var(--font-mono);
+  letter-spacing: 0.08em;
+  text-transform: uppercase;
+  color: var(--color-faint);
+  white-space: nowrap;
+}
+.act-head > span {
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.act-head > :last-child {
+  text-align: right;
+}
 .activity-row {
+  height: 23px;
+  font: 11px var(--font-mono);
+  font-variant-numeric: tabular-nums;
   border-bottom: 1px solid var(--row-line);
 }
 .activity-row:nth-child(even) {
   background-color: var(--row-stripe);
+}
+.act-time {
+  text-align: right;
+  font-size: 10px;
+  color: var(--color-faint);
+}
+.act-dir {
+  display: grid;
+  place-items: center;
+}
+/* What sent it, as a small key that shows it in the editor. */
+.act-chip {
+  display: inline-flex;
+  align-items: center;
+  max-width: 100%;
+  height: 17px;
+  padding: 0 6px;
+  border: 1px solid var(--color-edge);
+  border-radius: 3px;
+  background: var(--color-panel2);
+  color: var(--color-text);
+  font: 600 10px var(--font-mono);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  transition:
+    color var(--dur) var(--ease),
+    background-color var(--dur) var(--ease),
+    border-color var(--dur) var(--ease);
+}
+.act-chip:enabled:hover {
+  border-color: var(--color-edge-strong);
+  background: var(--color-panel3);
+  color: var(--color-bone);
+}
+.act-chip:disabled {
+  cursor: default;
+}
+.act-chip[data-tone="exp"] {
+  color: var(--color-muted);
+}
+.act-chip[data-tone="feedback"] {
+  color: var(--color-cold);
+  border-color: color-mix(in srgb, var(--color-cold) 28%, var(--color-edge));
+}
+.act-chip[data-tone="release"] {
+  color: var(--color-faint);
+  border-style: dashed;
+  background: transparent;
+}
+.act-chip[data-tone="none"] {
+  color: var(--color-faint);
+  background: transparent;
+  border-color: transparent;
+}
+/* The same source again: the chip steps back so a run reads as one group. */
+.act-chip[data-cont] {
+  background: transparent;
+  border-color: transparent;
+  color: var(--color-faint);
+}
+/* The message type: a tint of a light, not a fill. */
+.act-type {
+  justify-self: start;
+  padding: 0 4px;
+  border-radius: 3px;
+  font: 600 9px/14px var(--font-mono);
+  letter-spacing: 0.06em;
+  text-transform: uppercase;
+  color: var(--color-faint);
+}
+.act-type[data-type="cc"] {
+  color: var(--color-cold);
+  background: color-mix(in srgb, var(--color-cold) 12%, transparent);
+}
+.act-type[data-type="note"] {
+  color: var(--color-beam);
+  background: color-mix(in srgb, var(--color-beam) 14%, transparent);
+}
+.act-type[data-type="pc"] {
+  color: var(--color-live);
+  background: color-mix(in srgb, var(--color-live) 12%, transparent);
+}
+.act-num {
+  color: var(--color-text);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.act-value {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+  color: var(--color-text);
+  white-space: nowrap;
+}
+.act-value [data-tone="off"] {
+  color: var(--color-faint);
+}
+/* A CC value or velocity, 0..127, as a hairline gauge. Data: it jumps, no easing. */
+.act-bar {
+  flex-shrink: 0;
+  width: 36px;
+  height: 3px;
+  border-radius: 2px;
+  background: var(--color-edge);
+  overflow: hidden;
+}
+.act-bar > span {
+  display: block;
+  height: 100%;
+  background: var(--color-cold);
+}
+.act-count,
+.act-ch {
+  font-size: 10px;
+  color: var(--color-faint);
+}
+.act-ch {
+  text-align: right;
 }
 .activity-empty {
   display: flex;
@@ -874,7 +1102,7 @@ input[type="range"]::-webkit-slider-thumb {
 @media (max-width: 920px) {
   .conn-prefix,
   .preset-kicker,
-  .history-word:not([data-fault]) {
+  .history-word {
     display: none;
   }
 }
@@ -923,3 +1151,5 @@ input[type="range"]::-webkit-slider-thumb {
     display: none;
   }
 }
+
+

@@ -1,9 +1,10 @@
 import type { Backend } from "./api";
 import { cc, defaultConfig, mappingOf, type Op, validate } from "./lib/config";
-import { expFraction, expValue, RAW_MAX } from "./lib/exp";
+import { applyCurve, expOutput, expValue, normalizeCurve, RAW_MAX } from "./lib/exp";
 import { fractionRaw, sweepFraction, sweepOffset } from "./lib/expsim";
 import { indicatorLit } from "./lib/indicators";
 import { describeMidi } from "./lib/midi";
+import { pedalLabel } from "./lib/pedalname";
 import {
   checkName,
   copyName,
@@ -12,6 +13,13 @@ import {
   exportFileName,
   uniqueName,
 } from "./lib/presets";
+import {
+  createRecorder,
+  createWidener,
+  IDLE_CAPTURE,
+  sweepCalibration,
+  TOO_SMALL,
+} from "./lib/sweep";
 import { idleTrigger, pickMode, stepTrigger, type TriggerState, triggerLit } from "./lib/trigger";
 import { MIDI_LED_PORT_NAME, MIDI_PORT_NAME } from "./product";
 import type {
@@ -21,6 +29,10 @@ import type {
   Colour,
   Config,
   Device,
+  ExpCurve,
+  ExpRawEvent,
+  ExpWiden,
+  PedalModel,
   PresetInfo,
   PresetSource,
   State,
@@ -71,6 +83,16 @@ export interface SimOptions {
   /** Start each input's simulated pedal (bridge/sim.go) at a travel percent of the jack,
    *  or sweeping; null leaves it off. */
   simAt?: [SimStart, SimStart];
+  /** The real pedals' raw range, heel to toe, when unpinned; unset, the calibration's,
+   *  so the sweep always fills it. The browser mock sets an M-Audio EX-P's. */
+  travel?: [number, number];
+  /** Heel and toe raw for both inputs; unset, the default 0..65535. */
+  cal?: [number, number];
+  /** Each input's response curve; unset, linear. */
+  curves?: [ExpCurve, ExpCurve];
+  /** The real pedals read like an audio-taper pot: the raw value races near the heel
+   *  and crawls near the toe, as the M-Audio EX-P feels. Pinned positions stay linear. */
+  taper?: boolean;
 }
 
 /** How a simulated pedal starts: at a percent of the jack's range, or sweeping. */
@@ -132,6 +154,8 @@ export function createSim(opts: SimOptions = {}) {
   const modes = opts.triggers ?? ["engage", "off"];
   config.exp.forEach((x, n) => {
     x.trigger = pickMode(x.trigger, modes[n], n);
+    if (opts.cal) [x.min, x.max] = opts.cal;
+    if (opts.curves) x.curve = { ...opts.curves[n] };
   });
 
   const cables = opts.cables ?? [true, false];
@@ -174,64 +198,92 @@ export function createSim(opts: SimOptions = {}) {
   let lastIn = Number.NEGATIVE_INFINITY;
 
   const out: Activity[] = [];
-  const emit = (dir: Activity["dir"], bytes: number[]) => {
-    out.push({ dir, bytes, label: describeMidi(bytes), at: epoch + t });
+  /** What produced a message, as the bridge tags it (Activity.source...). */
+  type Src = Pick<Activity, "source" | "index"> & Partial<Pick<Activity, "pair" | "of">>;
+  const emit = (dir: Activity["dir"], bytes: number[], src: Src) => {
+    out.push({ dir, bytes, label: describeMidi(bytes), at: epoch + t, pair: [0, 0], ...src });
     if (dir === "out") lastOut = t;
     else lastIn = t;
-    if (dir === "out" && config.ledMode === "feedback" && bytes[0] >> 4 !== 0xc) {
+    // The DAW echoes what the switches send (a real one may, whatever the LED mode;
+    // the bridge records it either way). Not the pedals' sweeps.
+    const fromSwitch = src.source !== "exp" && src.source !== "trigger";
+    if (dir === "out" && fromSwitch && bytes[0] >> 4 !== 0xc) {
       echoes.push({ at: t + 25, bytes });
     }
   };
 
-  function down(sw: number, a: Action) {
+  function down(sw: number, a: Action, src: Src) {
     const ch = (a.channel - 1) & 15;
     if (a.kind === "cc") {
       if (a.mode === "toggle") {
         toggled[sw] = !toggled[sw];
-        emit("out", [0xb0 | ch, a.number, toggled[sw] ? a.value : 0]);
-      } else emit("out", [0xb0 | ch, a.number, a.value]);
-    } else if (a.kind === "note") emit("out", [0x90 | ch, a.number, a.value]);
-    else if (a.kind === "pc") emit("out", [0xc0 | ch, a.number]);
+        emit("out", [0xb0 | ch, a.number, toggled[sw] ? a.value : 0], src);
+      } else emit("out", [0xb0 | ch, a.number, a.value], src);
+    } else if (a.kind === "note") emit("out", [0x90 | ch, a.number, a.value], src);
+    else if (a.kind === "pc") emit("out", [0xc0 | ch, a.number], src);
   }
-  function up(a: Action) {
+  function up(a: Action, src: Src) {
     const ch = (a.channel - 1) & 15;
-    if (a.kind === "cc" && a.mode === "momentary") emit("out", [0xb0 | ch, a.number, 0]);
-    else if (a.kind === "note") emit("out", [0x80 | ch, a.number, 0]);
+    if (a.kind === "cc" && a.mode === "momentary") emit("out", [0xb0 | ch, a.number, 0], src);
+    else if (a.kind === "note") emit("out", [0x80 | ch, a.number, 0], src);
   }
 
   // Expression triggers, sent like mapping.Engine sends them.
-  function triggerDown(a: Action, on: boolean) {
+  function triggerDown(a: Action, on: boolean, n: number) {
     const ch = (a.channel - 1) & 15;
+    const src: Src = { source: "trigger", index: n };
     if (a.kind === "cc")
-      emit("out", [0xb0 | ch, a.number, a.mode === "toggle" && !on ? 0 : a.value]);
-    else if (a.kind === "note") emit("out", [0x90 | ch, a.number, a.value]);
-    else if (a.kind === "pc") emit("out", [0xc0 | ch, a.number]);
+      emit("out", [0xb0 | ch, a.number, a.mode === "toggle" && !on ? 0 : a.value], src);
+    else if (a.kind === "note") emit("out", [0x90 | ch, a.number, a.value], src);
+    else if (a.kind === "pc") emit("out", [0xc0 | ch, a.number], src);
   }
-  const triggerUp = up;
-  /** Input n's trigger lets go: the cable came out, the link dropped, the config changed. */
-  function letGo(n: number) {
+  /** Input n's trigger lets go: the cable came out or the link dropped (forced), or the
+   *  config changed. */
+  function letGo(n: number, forced = true) {
     if (!trig[n].held) return;
     trig[n] = { ...trig[n], held: false, due: null };
-    triggerUp(config.exp[n].trigger.action);
+    up(
+      config.exp[n].trigger.action,
+      forced ? { source: "release", of: "trigger", index: n } : { source: "trigger", index: n },
+    );
   }
 
+  const tapSrc = (sw: number): Src => ({ source: "switch", index: sw });
   function press(sw: number) {
     held |= 1 << sw;
     pressedAt[sw] = t;
     longFired[sw] = false;
     const s = config.switches[sw];
-    if (s.long.kind === "off") down(sw, s.tap);
+    if (s.long.kind === "off") down(sw, s.tap, tapSrc(sw));
   }
   function unpress(sw: number) {
     held &= ~(1 << sw);
     const s = config.switches[sw];
-    if (s.long.kind === "off") up(s.tap);
-    else if (longFired[sw]) up(s.long);
+    if (s.long.kind === "off") up(s.tap, tapSrc(sw));
+    else if (longFired[sw]) up(s.long, { source: "long", index: sw });
     else {
-      down(sw, s.tap);
-      up(s.tap);
+      down(sw, s.tap, tapSrc(sw));
+      up(s.tap, tapSrc(sw));
     }
   }
+  /** The first combo pressed and let go, as the engine sends it. */
+  /** The link dropped: like Engine.Reset, what a held switch sounds is let go. */
+  function dropHeld() {
+    for (let sw = 0; sw < SWITCHES; sw++) {
+      if (!(held & (1 << sw))) continue;
+      const s = config.switches[sw];
+      const long = s.long.kind !== "off";
+      if (!long || longFired[sw]) {
+        up(long ? s.long : s.tap, { source: "release", of: long ? "long" : "switch", index: sw });
+      }
+    }
+    held = 0;
+    release = null;
+  }
+  const comboSrc = (): Src => {
+    const k = config.combos[0];
+    return { source: "combo", index: 0, pair: [k.a, k.b] };
+  };
 
   function step(dt: number): Activity[] {
     out.length = 0;
@@ -243,7 +295,7 @@ export function createSim(opts: SimOptions = {}) {
       if (next === "searching" && connState !== "searching") {
         searchFrom = t - p;
         lost = connState === "connected";
-        held = 0;
+        dropHeld();
       }
       connState = next;
     } else if (!opts.fixedState) {
@@ -257,13 +309,20 @@ export function createSim(opts: SimOptions = {}) {
     if (live && opts.autoPress !== false) {
       if (!release && t >= nextPress) {
         const sw = Math.floor(rand() * SWITCHES);
-        const long = config.switches[sw].long.kind !== "off" && rand() < 0.5;
-        press(sw);
-        const dur = long ? config.longPressMs + 300 : 140 + rand() * 520;
-        release = { sw, at: t + dur };
+        if (config.combos.length > 0 && rand() < 0.15) {
+          // Now and then, both switches of the first combo at once.
+          down(0, config.combos[0].action, comboSrc());
+          release = { sw: -1, at: t + 200 };
+        } else {
+          const long = config.switches[sw].long.kind !== "off" && rand() < 0.5;
+          press(sw);
+          const dur = long ? config.longPressMs + 300 : 140 + rand() * 520;
+          release = { sw, at: t + dur };
+        }
       }
       if (release && t >= release.at) {
-        unpress(release.sw);
+        if (release.sw < 0) up(config.combos[0].action, comboSrc());
+        else unpress(release.sw);
         release = null;
         nextPress = t + 900 + rand() * 2600;
       }
@@ -277,12 +336,12 @@ export function createSim(opts: SimOptions = {}) {
         t - pressedAt[sw] >= config.longPressMs
       ) {
         longFired[sw] = true;
-        down(sw, s.long);
+        down(sw, s.long, { source: "long", index: sw });
       }
     }
     while (echoes.length && echoes[0].at <= t) {
       const e = echoes.shift()!;
-      emit("in", e.bytes);
+      emit("in", e.bytes, { source: "feedback", index: -1 });
       const st = e.bytes[0] >> 4;
       config.switches.forEach((s, sw) => {
         const want = s.tap.kind === "cc" ? 0xb : s.tap.kind === "note" ? 0x9 : -1;
@@ -313,21 +372,24 @@ export function createSim(opts: SimOptions = {}) {
       } else if (pin !== undefined && pin !== null) {
         raw[n] = Math.round(x.min + ((x.max - x.min) * pin) / 100);
       } else {
-        const f = sweep(t + n * 4000);
-        raw[n] = x.min + (x.max - x.min) * f + (f > 0 && f < 1 ? (rand() - 0.5) * 120 : 0);
+        const foot = sweep(t + n * 4000);
+        const f = opts.taper ? applyCurve(TAPER, foot) : foot;
+        const [heel, toe] = opts.travel ?? [x.min, x.max];
+        raw[n] = heel + (toe - heel) * f + (f > 0 && f < 1 ? (rand() - 0.5) * 120 : 0);
         raw[n] = Math.round(Math.min(RAW_MAX, Math.max(0, raw[n])));
       }
-      const f = x.enabled ? expFraction(raw[n], x) : null;
+      // The trigger reads the value going out: after the curve, like the engine.
+      const f = x.enabled ? expOutput(raw[n], x) : null;
       const r = stepTrigger(trig[n], x.trigger, f === null ? null : f * 100, t);
       trig[n] = r.state;
-      if (r.release) triggerUp(x.trigger.action);
-      if (r.press) triggerDown(x.trigger.action, r.state.on);
+      if (r.release) up(x.trigger.action, { source: "trigger", index: n });
+      if (r.press) triggerDown(x.trigger.action, r.state.on, n);
       if (x.enabled && t - lastExpAt[n] >= 90) {
         const v = expValue(raw[n], x) ?? 0;
         if (Math.abs(v - lastExpSent[n]) >= 2) {
           lastExpSent[n] = v;
           lastExpAt = lastExpAt.map((a, i) => (i === n ? t : a));
-          emit("out", [0xb0 | ((x.channel - 1) & 15), x.cc, v]);
+          emit("out", [0xb0 | ((x.channel - 1) & 15), x.cc, v], { source: "exp", index: n });
         }
       }
     }
@@ -355,25 +417,31 @@ export function createSim(opts: SimOptions = {}) {
       });
     }
     // Go's words: a scan, then a countdown to the next one (ble/loop.go).
+    const model = mockModel(
+      config.pedal.name || (live || connState === "connecting" ? MOCK_PEDAL : ""),
+    );
+    const label = pedalLabel(config.pedal.name, model);
     const since = t - searchFrom;
     const searching =
       lost && since < 1500
         ? "Connection lost, reconnecting"
         : since % 6000 < 2000
-          ? `Looking for ${config.pedal.name || "a Spark Control X"}`
+          ? `Looking for ${config.pedal.address ? label : "your pedal"}`
           : `Not found, trying again in ${Math.ceil((6000 - (since % 6000)) / 1000)} s`;
     const detail: Record<BleState, string> = {
       off: "Bluetooth is off",
       idle: "",
       searching,
-      connecting: `Connecting to ${config.pedal.name || "the Spark Control X"}`,
-      connected: `Connected to ${config.pedal.name || "the Spark Control X"}`,
+      connecting: `Connecting to ${pedalLabel(config.pedal.name || MOCK_PEDAL, model)}`,
+      connected: `Connected to ${pedalLabel(config.pedal.name || MOCK_PEDAL, model)}`,
     };
     return {
       state: connState,
       detail: detail[connState],
-      name: live || connState === "connecting" ? config.pedal.name || "SparkX v4.1.23 fbfc" : "",
+      name:
+        live || connState === "connecting" ? config.pedal.name || MOCK_PEDAL : config.pedal.name,
       address: live ? config.pedal.address : "",
+      model,
       firmware: live ? "4.1.23" : "",
       profile: live ? 2 : -1,
       profileName: live ? "Live Set" : "",
@@ -445,7 +513,7 @@ export function createSim(opts: SimOptions = {}) {
         const was = config.exp[n];
         const sameAction = JSON.stringify(x.trigger.action) === JSON.stringify(was.trigger.action);
         if (x.enabled !== was.enabled || x.trigger.mode !== was.trigger.mode || !sameAction) {
-          letGo(n);
+          letGo(n, false);
           const keep =
             sameAction && x.trigger.action.kind === "cc" && x.trigger.action.mode === "toggle";
           trig = trig.map((s, i) => (i === n ? { ...s, on: s.on && keep } : s));
@@ -661,13 +729,17 @@ export function demoScript(name: string): DemoStep[] {
  *  ?state=off|idle|searching|connecting|connected, ?cycle (walk through them for ever:
  *  searching, connecting, connected, link lost), ?freeze=N (LinkOverlay), ?seed=N, ?hold=I,A (switch names),
  *  ?cables=11 (exp1, exp2), ?midi=error, ?still (no automatic presses), ?save=error
- *  (every save is refused), ?power=usb|battery (pin USB power; unset, it comes and goes),
+ *  (every save is refused), ?save=slow (every save takes a minute), ?power=usb|battery (pin USB power; unset, it comes and goes),
  *  ?lamp=amp|app (open on an indicator lamp), ?trigger=engage,toe (the two inputs'
  *  trigger modes; unset, engage,off), ?exp=60,98 (pin each pedal at a travel percent;
  *  "-" or unset sweeps it), ?sim=40,sweep (start each input's simulated
  *  pedal at a percent of the jack, or sweeping; "-" or unset leaves it off), ?presets=one (a single preset; otherwise four samples),
  *  ?library=corrupt (the library error Go shows after a damaged file),
- *  ?picker=open|rename|delete (App opens the preset picker). See also demoScript (?demo=). */
+ *  ?picker=open|rename|delete (App opens the preset picker), ?cal=21448,27500 (both
+ *  inputs' heel and toe; unset, as swept from the mock pedals, which read raw 256..27500
+ *  like an M-Audio EX-P), ?capture=1|2 (a calibration sweep starts on that input once
+ *  the pedal is up), ?curve=gentle,custom:0.35 (the inputs' response curves; one name
+ *  sets both; also s:0.8:0.4 for strength and centre, custom:0.3/0.1_0.7/0.5 for points), ?taper (the mock pedals read like an audio-taper pot). See also demoScript (?demo=). */
 export function createMockBackend(q: URLSearchParams): Backend {
   const names = ["I", "II", "A", "III", "IV", "B"];
   const holdMask = (q.get("hold") ?? "")
@@ -682,6 +754,25 @@ export function createMockBackend(q: URLSearchParams): Backend {
   const pinQ = (s: string | undefined) => (s && /^\d+(\.\d+)?$/.test(s) ? Number(s) : null);
   const simQ = q.get("sim")?.split(",");
   const simStart = (s: string | undefined): SimStart => (s === "sweep" ? "sweep" : pinQ(s));
+  const calQ = q.get("cal")?.split(",").map(Number);
+  // ?curve=gentle,custom:0.35 or s:0.8:0.4 (strength, centre) or custom:0.3/0.1_0.7/0.5 (points)
+  const curveQ = (s: string | undefined): ExpCurve => {
+    const [kind, a, b] = (s ?? "").split(":");
+    if (kind === "s" && a) {
+      return normalizeCurve({ kind, amount: 0, strength: Number(a) || 0, centre: Number(b) || 0 });
+    }
+    if (kind === "custom" && a?.includes("/")) {
+      const points = a.split("_").map((xy) => {
+        const [x, y] = xy.split("/").map(Number);
+        return { x, y };
+      });
+      return normalizeCurve({ kind, amount: 0, points });
+    }
+    return normalizeCurve({ kind: kind as ExpCurve["kind"], amount: Number(a ?? 0) || 0 });
+  };
+  const curvesQ = q.get("curve")?.split(",");
+  const cal: [number, number] =
+    calQ?.length === 2 && calQ.every(Number.isFinite) ? [calQ[0], calQ[1]] : EX_P_SWEPT;
   const sim = createSim({
     triggers: trigQ ? [modeQ(trigQ[0]), modeQ(trigQ[1])] : undefined,
     expAt: expQ ? [pinQ(expQ[0]), pinQ(expQ[1])] : undefined,
@@ -694,6 +785,10 @@ export function createMockBackend(q: URLSearchParams): Backend {
     autoPress: !q.has("still"),
     powered: q.has("power") ? q.get("power") === "usb" : undefined,
     epoch: Date.now(),
+    travel: EX_P,
+    cal,
+    curves: curvesQ ? [curveQ(curvesQ[0]), curveQ(curvesQ[1] ?? curvesQ[0])] : undefined,
+    taper: q.has("taper"),
   });
   let launchAtLogin = false;
   const lib = createMockLibrary(sim.config, q.get("presets") === "one" ? [] : samplePresets());
@@ -705,12 +800,13 @@ export function createMockBackend(q: URLSearchParams): Backend {
   const run = (c: Config) => sim.setConfig({ ...c, pedal: sim.config.pedal });
   const midiError = q.get("midi") === "error";
   const saveError = q.get("save") === "error";
+  const saveSlow = q.get("save") === "slow";
   /** Go's SaveConfigInto: stores into preset `id`, runs it only if `id` is active now. */
   const saveInto = async (id: string, cfg: Config) => {
     // Counted for browser checks (a scrub must save once).
     const w = window as unknown as { __mockSaves?: number };
     w.__mockSaves = (w.__mockSaves ?? 0) + 1;
-    await sleep(120);
+    await sleep(saveSlow ? 60_000 : 120);
     if (saveError) throw new Error("could not write config.json: read-only file system");
     const err = validate(cfg);
     if (err) throw new Error(err);
@@ -719,6 +815,37 @@ export function createMockBackend(q: URLSearchParams): Backend {
   };
   const stateCbs = new Set<(s: State) => void>();
   const actCbs = new Set<(a: Activity) => void>();
+  const rawCbs = new Set<(e: ExpRawEvent) => void>();
+  const widenCbs = new Set<(e: ExpWiden) => void>();
+  // Calibration sweeps and learning the range, as the bridge does them (lib/sweep.ts).
+  const recorders: (ReturnType<typeof createRecorder> | null)[] = [null, null];
+  const wideners = [createWidener(), createWidener()];
+  const lastRaw = [-1, -1];
+  const lastCal = ["", ""];
+  let watching = false;
+  /** Each raw value as the pedal would report it: only when it changes. */
+  const feedRaw = () => {
+    const now = Date.now();
+    const st = sim.status();
+    const ev: ExpRawEvent = { samples: [[], []] };
+    st.expRaw.forEach((raw, n) => {
+      const x = sim.config.exp[n];
+      const calKey = `${x.min}:${x.max}`;
+      if (calKey !== lastCal[n]) {
+        lastCal[n] = calKey;
+        wideners[n].reset();
+      }
+      if (raw < 0 || raw === lastRaw[n]) return;
+      lastRaw[n] = raw;
+      recorders[n]?.add(raw, now);
+      ev.samples[n].push({ t: now, v: raw });
+      const p = recorders[n] ? null : wideners[n].add(x, raw, now);
+      if (p) for (const cb of widenCbs) cb({ n, low: p[0], high: p[1] });
+    });
+    if (watching && (ev.samples[0].length || ev.samples[1].length)) {
+      for (const cb of rawCbs) cb(ev);
+    }
+  };
 
   const state = (): State => ({
     pedal: sim.status(),
@@ -739,6 +866,7 @@ export function createMockBackend(q: URLSearchParams): Backend {
     expTrigger: sim.triggers(),
     expSim: sim.simState().on,
     expSweep: sim.simState().sweep,
+    expCapture: recorders.map((r) => (r ? r.view() : IDLE_CAPTURE)),
   });
 
   // For browser checks: window.__mockMenu("Ableton live") switches the way Go's menu-bar
@@ -762,12 +890,34 @@ export function createMockBackend(q: URLSearchParams): Backend {
     });
   }
 
+  /** App.StartExpSweep: needs a cable; starts from where the pedal is. */
+  const startSweep = (n: number) => {
+    const st = sim.status();
+    if (!st.cables[n]) throw new Error(`plug an expression pedal into jack ${n + 1} first`);
+    const r = createRecorder(Date.now());
+    if (st.expRaw[n] >= 0) r.add(st.expRaw[n], Date.now());
+    recorders[n] = r;
+  };
+  // ?capture=1|2: a sweep starts on that input once the pedal is up (screenshots).
+  const captureQ = Number(q.get("capture"));
+  if (captureQ === 1 || captureQ === 2) {
+    const tryStart = setInterval(() => {
+      try {
+        startSweep(captureQ - 1);
+        clearInterval(tryStart);
+      } catch {
+        // No cable yet: still connecting.
+      }
+    }, 200);
+  }
+
   let last = performance.now();
   setInterval(() => {
     const now = performance.now();
     const acts = sim.step(now - last);
     last = now;
     for (const a of acts) for (const cb of actCbs) cb(a);
+    feedRaw();
     const s = state();
     for (const cb of stateCbs) cb(s);
   }, 50);
@@ -785,9 +935,15 @@ export function createMockBackend(q: URLSearchParams): Backend {
     },
     Scan: async (): Promise<Device[]> => {
       await sleep(1500);
+      const found = (name: string, address: string, rssi: number, system: boolean): Device => {
+        const model = mockModel(name);
+        return { name, address, rssi, system, model, verified: model.id !== "" };
+      };
       return [
-        { name: "SparkX v4.1.23 fbfc", address: "4F1A-SPARKX-MOCK", rssi: -48, system: true },
-        { name: "SparkX v4.1.20 a01e", address: "9C02-SPARKX-MOCK", rssi: -77, system: false },
+        found(MOCK_PEDAL, "4F1A-SPARKX-MOCK", -48, true),
+        found("REACTOR Control 3c9e", "7B10-REACTOR-MOCK", -61, false),
+        found("SparkX v4.1.20 a01e", "9C02-SPARKX-MOCK", -77, false),
+        found("BT500S-2", "D7E4-AIRTURN-MOCK", -70, false), // unverified: only the switch service
       ];
     },
     ChoosePedal: async (address, name) => {
@@ -803,6 +959,22 @@ export function createMockBackend(q: URLSearchParams): Backend {
     SimulateExp: async (n, on) => sim.simulate(n, on),
     SetSimExp: async (n, f) => sim.simPosition(n, f),
     SimSweep: async (n, on) => sim.simSweep(n, on),
+    StartExpSweep: async (n) => startSweep(n),
+    FinishExpSweep: async (n) => {
+      const r = recorders[n];
+      if (!r) throw new Error(`expression ${n + 1} is not being swept`);
+      const v = r.view();
+      const res = sweepCalibration(v.low, v.high);
+      if (!res) throw new Error(TOO_SMALL);
+      recorders[n] = null;
+      return res;
+    },
+    CancelExpSweep: async (n) => {
+      recorders[n] = null;
+    },
+    WatchExpRaw: async (on) => {
+      watching = on;
+    },
     SetLaunchAtLogin: async (on) => {
       launchAtLogin = on;
     },
@@ -856,5 +1028,32 @@ export function createMockBackend(q: URLSearchParams): Backend {
       actCbs.add(cb);
       return () => actCbs.delete(cb);
     },
+    onExpRaw: (cb) => {
+      rawCbs.add(cb);
+      return () => rawCbs.delete(cb);
+    },
+    onExpWiden: (cb) => {
+      widenCbs.add(cb);
+      return () => widenCbs.delete(cb);
+    },
   };
+}
+
+/** The mock's expression pedals read like the M-Audio EX-P on a real jack
+ *  (docs/PROTOCOL-NOTES.md): raw 256 at the heel to 27500 at the toe. */
+const EX_P: [number, number] = [256, 27500];
+/** ?taper: how an audio-taper pot reads against the foot's position. */
+const TAPER: ExpCurve = { kind: "fast", amount: 0 };
+/** What a sweep of them calibrates: each end 1 % of the span inside. */
+const EX_P_SWEPT: [number, number] = [528, 27228];
+
+/** The mock's pedal, as a Spark Control X advertises itself. */
+const MOCK_PEDAL = "SparkX v4.1.23 fbfc";
+
+/** sparkx.ModelForName for the mock: the two known models' prefixes. */
+function mockModel(name: string): PedalModel {
+  const n = name.trim().toLowerCase();
+  if (n.startsWith("sparkx")) return { id: "spark-control-x", name: "Spark Control X" };
+  if (n.startsWith("reactor control")) return { id: "reactor-control", name: "REACTOR Control" };
+  return { id: "", name: "" };
 }

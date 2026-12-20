@@ -36,7 +36,28 @@ export interface ExpConfig {
   min: number; // raw 0..65535 at the heel
   max: number; // raw 0..65535 at the toe; may be below min (toe reads lower), never equal
   invert: boolean; // the user's own flip, on top of heel=0 toe=127
+  curve: ExpCurve; // how the travel bends on its way out
   trigger: ExpTrigger;
+}
+
+/** mapping.CurveKind. */
+export type CurveKind = "linear" | "gentle" | "fast" | "s" | "custom";
+
+/** mapping.CurvePoint: a point a Custom curve passes through (travel x, output y, 0..1). */
+export interface CurvePoint {
+  x: number;
+  y: number;
+}
+
+/** mapping.ExpCurve. amount shapes "custom" without points, -1..1 (0 linear, >0 gentle,
+ *  <0 fast). strength (0..1) and centre (0.1..0.9) shape "s"; both absent or 0 is the
+ *  default S (0.6, 0.5). points shape "custom" when present. */
+export interface ExpCurve {
+  kind: CurveKind;
+  amount: number;
+  strength?: number;
+  centre?: number;
+  points?: CurvePoint[];
 }
 
 /** mapping.TriggerMode: "engage" is auto-engage (leave the heel), "toe" a toe click. */
@@ -79,12 +100,21 @@ export interface Config {
 
 export type BleState = "off" | "idle" | "searching" | "connecting" | "connected";
 
+/** sparkx.ModelInfo: "spark-control-x", "reactor-control" or "compatible" (an AirTurn-based
+ *  pedal recognised by its services). id "" = not known. */
+export interface PedalModel {
+  id: string;
+  name: string;
+}
+
 /** ble.Status, with sparkx.Status embedded (flattened in JSON). */
 export interface Status {
   state: BleState;
   detail: string;
   name: string;
   address: string;
+  /** The model of the pedal connected, being connected to, or remembered. */
+  model: PedalModel;
   firmware: string;
   profile: number; // -1 until read
   profileName: string;
@@ -118,6 +148,53 @@ export interface State {
   expSim: boolean[];
   /** 2: each simulated pedal is sweeping heel to toe on its own. */
   expSweep: boolean[];
+  /** 2: each input's calibration sweep (bridge.Capture). */
+  expCapture: Capture[];
+}
+
+/** bridge.Capture: a calibration sweep as it stands. Times are unix ms. */
+export interface Capture {
+  on: boolean;
+  /** The lowest and highest values seen, -1 before any value. */
+  low: number;
+  high: number;
+  /** The plain extremes, -1 before any value. */
+  rawLow: number;
+  rawHigh: number;
+  samples: number;
+  /** Turns back once the span is wide enough to count. */
+  reversals: number;
+  /** Wide enough and turned back: at rest it can end. */
+  ready: boolean;
+  startedAt: number;
+  movedAt: number;
+  extremeAt: number;
+}
+
+/** bridge.SweepResult: a finished sweep, extremes as kept and heel/toe inset. */
+export interface SweepResult {
+  low: number;
+  high: number;
+  heel: number;
+  toe: number;
+}
+
+/** One raw value and when it came (unix ms). */
+export interface RawSample {
+  t: number;
+  v: number;
+}
+
+/** The "expraw" event: each input's raw values since the last one, oldest first. */
+export interface ExpRawEvent {
+  samples: RawSample[][];
+}
+
+/** The "expwiden" event: Go proposes widening input n's range to low..high. */
+export interface ExpWiden {
+  n: number;
+  low: number;
+  high: number;
 }
 
 /** presets.Info: a preset as the picker lists it. */
@@ -136,13 +213,35 @@ export interface Device {
   address: string;
   rssi: number;
   system: boolean;
+  model: PedalModel;
+  /** false: listed because it advertises the switch or BLE-MIDI service under an unknown
+   *  name. Connecting tells whether it is a pedal. */
+  verified: boolean;
 }
+
+/** mapping.Source: what produced a message. "release" is a release forced by a
+ *  disconnect or a cable coming out; "feedback" is MIDI in from the LED port. */
+export type ActivitySource =
+  | "switch"
+  | "long"
+  | "combo"
+  | "exp"
+  | "trigger"
+  | "feedback"
+  | "release";
 
 export interface Activity {
   dir: "out" | "in";
   bytes: number[];
   label: string;
   at: number; // unix milliseconds
+  source: ActivitySource;
+  /** The switch 0..5, expression input 0..1 or combo index; -1 for none. */
+  index: number;
+  /** A combo's two switches. */
+  pair: [number, number];
+  /** For "release": what it lets go of ("switch" | "long" | "combo" | "trigger"). */
+  of?: ActivitySource;
 }
 
 export type ExpEdge = "min" | "max";

@@ -14,7 +14,8 @@ an Apple Developer account it still publishes a DMG, marked "not notarized".
 | `scripts/release/notarize.sh` | `notarytool submit --wait`, prints Apple's log on rejection, staples. |
 | `scripts/release/dmg.sh` | The DMG: the app and an Applications link. |
 | `scripts/release/release.sh` | All of the above in order, then verification and `SHA256SUMS.txt`. |
-| `.github/workflows/release.yml` | On a `v*` tag: import the certificate, `make release`, upload to the GitHub release. |
+| `.github/workflows/release.yml` | On a `v*` tag: import the certificate, `make release`, upload to the GitHub release. Then the Linux jobs build, smoke-test and append the experimental AppImage/.deb files and `SHA256SUMS-linux.txt`. |
+| `scripts/linux/*`, `build/linux/*` | The Linux build (`make linux`, Docker), packages and smoke test. No signing. |
 
 `make release VERSION=vX.Y.Z` runs `release.sh`. It picks its mode from what it finds:
 
@@ -236,5 +237,5 @@ The localStorage copy only helps where the storage survives, such as `wails dev`
 browser mock: the packaged app has a new bundle id and so a new, empty WebKit store. The
 theme is the only setting that matters there, and it falls back to "follow macOS".
 
-`SparkX` on its own in `internal/sparkx`, `internal/ble/find.go` and `tools/probe` is the
+`SparkX` on its own in `internal/sparkx/models.go`, the ble tests and `tools/probe` is the
 pedal's Bluetooth name, not the app's. Leave it.

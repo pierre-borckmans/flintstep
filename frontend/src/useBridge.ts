@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import type { Backend } from "./api";
 import { errorText } from "./api";
+import { type LogEntry, pushActivity } from "./lib/activity";
 import { type Autosave, browserTimers, createAutosave, type SaveStatus } from "./lib/autosave";
 import {
   edit,
@@ -16,7 +17,7 @@ import * as H from "./lib/history";
 import { createSaveRouter } from "./lib/saveinto";
 import type { Gesture } from "./lib/scrub";
 import * as S from "./lib/stacks";
-import type { Activity, Config, ExpEdge, PedalRef, PresetSource, State } from "./types";
+import type { Config, ExpEdge, PedalRef, PresetSource, State } from "./types";
 
 export const LOG_SIZE = 50;
 /** How long the edits must settle before they are saved. */
@@ -24,7 +25,7 @@ export const SAVE_DELAY_MS = 300;
 /** Histories of this many presets are kept, the least recently used going first. */
 export const KEPT_HISTORIES = 20;
 
-export type LoggedActivity = Activity & { id: number };
+export type LoggedActivity = LogEntry;
 
 /** Everything the UI holds: the live State from Go, the mapping being edited with its
  *  undo history, and the recent MIDI.
@@ -42,6 +43,8 @@ export function useBridge(backend: Backend) {
   const [history, setHistory] = useState<H.History<Config> | null>(null);
   const [shownPreset, setShownPreset] = useState("");
   const [log, setLog] = useState<LoggedActivity[]>([]);
+  /** Messages since the log was last cleared, a sweep's folded ones included. */
+  const [logTotal, setLogTotal] = useState(0);
   const [saveStatus, setSaveStatus] = useState<SaveStatus>({ kind: "saved" });
   const [savedAt, setSavedAt] = useState<number | null>(null);
   const [presetError, setPresetError] = useState<string | null>(null);
@@ -223,8 +226,9 @@ export function useBridge(backend: Backend) {
       if (moved && !busy.current) void checkExternal();
     });
     const offAct = backend.onActivity((a) => {
-      const row = { ...a, id: ++seq.current };
-      setLog((l) => [row, ...l].slice(0, LOG_SIZE));
+      const id = ++seq.current;
+      setLog((l) => pushActivity(l, a, id, LOG_SIZE));
+      setLogTotal((n) => n + 1);
     });
     return () => {
       alive = false;
@@ -279,6 +283,22 @@ export function useBridge(backend: Backend) {
       if (gesture.done) own()?.change(H.current(pushed));
     },
     [commit, rules, show],
+  );
+
+  /** An edit with its own history label, not the described one: a sweep's calibration,
+   *  a widening learnt while playing. Edits with the same `key` within the coalescing
+   *  gap, or with the same `burst` however far apart, join one entry (a widening burst);
+   *  a null key is a step of its own. Saved like any edit, after the autosave delay. */
+  const applyAs = useCallback(
+    (op: Op, label: string, key: string | null = null, burst: number | null = null) => {
+      const s = stacks.current;
+      if (!s) return;
+      const h = S.active(s);
+      commit(
+        H.push(h, rules, edit(H.current(h), op), { at: Date.now(), key, label, gesture: burst }),
+      );
+    },
+    [commit, rules],
   );
 
   const undo = useCallback(() => {
@@ -441,11 +461,18 @@ export function useBridge(backend: Backend) {
     state,
     config,
     log,
+    logTotal,
+    /** Empties the activity log (the UI's own: Go keeps no history). */
+    clearLog: () => {
+      setLog([]);
+      setLogTotal(0);
+    },
     saveStatus,
     savedAt,
     /** The active preset's undo history. */
     history,
     apply,
+    applyAs,
     undo,
     redo,
     jump,
