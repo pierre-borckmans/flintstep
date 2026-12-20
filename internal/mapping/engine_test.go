@@ -570,6 +570,46 @@ func TestEngineFeedbackRecordedInLocalMode(t *testing.T) {
 	}
 }
 
+func TestBColorFeedback(t *testing.T) {
+	cfg := Default()
+	cfg.LEDMode = LEDFeedback
+	cfg.Brightness = 100
+	cfg.Switches[bSwitch].Colour = sparkx.Colour{R: 255}
+	cfg.Switches[bSwitch].Tap = Action{Kind: KindCC, Channel: 1, Number: 86, Value: 127, Mode: Toggle}
+	e := NewEngine(cfg)
+	assertLamp := func(want sparkx.Colour) {
+		t.Helper()
+		if got := e.Lamps()[bSwitch]; got != want {
+			t.Fatalf("B lamp = %+v, want %+v", got, want)
+		}
+	}
+	off := sparkx.Colour{}
+	purple := sparkx.Colour{R: 160, G: 32, B: 240}
+	white := sparkx.Colour{R: 255, G: 255, B: 255}
+	e.Feedback(cc(16, bColorController, 1))
+	assertLamp(off) // Choosing a color cannot turn on the lamp.
+	e.Feedback(cc(1, 86, 127))
+	assertLamp(purple)
+	e.Feedback(cc(1, 80, 127))
+	other := e.Lamps()[0]
+	if !e.Feedback(cc(16, bColorController, 2)) {
+		t.Fatal("color change while B is lit was not detected")
+	}
+	assertLamp(white)
+	if e.Lamps()[0] != other {
+		t.Fatal("B color change affected switch I")
+	}
+	e.Feedback(cc(16, bColorController, 1))
+	assertLamp(purple)
+	e.Feedback(cc(1, 86, 0))
+	assertLamp(off)
+	e.Feedback(cc(16, bColorController, 0))
+	e.Feedback(cc(1, 86, 99))
+	assertLamp(cfg.Switches[bSwitch].Colour)
+	e.Feedback(cc(16, bColorController, 3))
+	assertLamp(cfg.Switches[bSwitch].Colour)
+}
+
 func TestEngineExp(t *testing.T) {
 	type feed struct {
 		raw  int

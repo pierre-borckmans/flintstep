@@ -13,6 +13,10 @@ func NewVirtual(client, source, dest string, onDest func(msg []byte)) (*Virtual,
 	return nil, ErrUnsupported
 }
 
+func NewIACBridge(client, bus, dest string, onDest func(msg []byte)) (*Virtual, error) {
+	return nil, ErrUnsupported
+}
+
 // Send reports that this platform has no CoreMIDI.
 func (v *Virtual) Send(msg []byte) error { return ErrUnsupported }
 

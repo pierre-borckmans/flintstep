@@ -54,6 +54,13 @@ static OSStatus newDest(MIDIClientRef client, const char *name, uintptr_t ref, M
 	return st;
 }
 
+static OSStatus newOutput(MIDIClientRef client, const char *name, MIDIPortRef *port) {
+	CFStringRef n = cfstr(name);
+	OSStatus st = MIDIOutputPortCreate(client, n, port);
+	CFRelease(n);
+	return st;
+}
+
 static OSStatus setStr(MIDIObjectRef o, CFStringRef prop, const char *v) {
 	CFStringRef s = cfstr(v);
 	OSStatus st = MIDIObjectSetStringProperty(o, prop, s);
@@ -65,15 +72,40 @@ static OSStatus setUID(MIDIObjectRef o, SInt32 uid) {
 	return MIDIObjectSetIntegerProperty(o, kMIDIPropertyUniqueID, uid);
 }
 
+// IAC endpoints belong to the system driver and stay alive when the bridge quits.
+static MIDIEndpointRef findIACDestination(const char *name) {
+	CFStringRef expected = cfstr(name);
+	MIDIEndpointRef result = 0;
+	for (ItemCount i = 0; i < MIDIGetNumberOfDestinations(); i++) {
+		MIDIEndpointRef endpoint = MIDIGetDestination(i);
+		MIDIEntityRef entity = 0;
+		MIDIDeviceRef device = 0;
+		if (MIDIEndpointGetEntity(endpoint, &entity) != noErr || !entity ||
+			MIDIEntityGetDevice(entity, &device) != noErr || !device) continue;
+		CFStringRef deviceName = NULL;
+		if (MIDIObjectGetStringProperty(device, kMIDIPropertyName, &deviceName) != noErr || !deviceName) continue;
+		Boolean isIAC = CFEqual(deviceName, CFSTR("IAC Driver"));
+		CFRelease(deviceName);
+		if (!isIAC) continue;
+		CFStringRef endpointName = NULL;
+		if (MIDIObjectGetStringProperty(endpoint, kMIDIPropertyName, &endpointName) != noErr || !endpointName) continue;
+		Boolean matches = CFEqual(endpointName, expected);
+		CFRelease(endpointName);
+		if (matches) { result = endpoint; break; }
+	}
+	CFRelease(expected);
+	return result;
+}
+
 // sendMsg wraps one message in a one-packet list stamped "now" and hands it to every
-// client listening to the virtual source.
-static OSStatus sendMsg(MIDIEndpointRef src, const Byte *data, int len) {
+// client listening to the virtual source, or sends it through an IAC destination.
+static OSStatus sendMsg(MIDIPortRef port, MIDIEndpointRef endpoint, const Byte *data, int len) {
 	Byte buf[sizeof(MIDIPacketList) + 512];
 	MIDIPacketList *pl = (MIDIPacketList *)buf;
 	MIDIPacket *p = MIDIPacketListInit(pl);
 	p = MIDIPacketListAdd(pl, sizeof(buf), p, 0, (ByteCount)len, data);
 	if (p == NULL) return -50; // paramErr
-	return MIDIReceived(src, pl);
+	return port ? MIDISend(port, endpoint, pl) : MIDIReceived(endpoint, pl);
 }
 */
 import "C"
@@ -104,6 +136,8 @@ type Virtual struct {
 	closed bool
 	client C.MIDIClientRef
 	src    C.MIDIEndpointRef
+	bus    C.MIDIEndpointRef // owned by the IAC Driver, never disposed here
+	output C.MIDIPortRef
 	dst    C.MIDIEndpointRef
 	ref    uintptr
 
@@ -150,6 +184,16 @@ func goDestRead(ref C.uintptr_t, data *C.Byte, n C.int) {
 // the same on every launch. onDest, if not nil, gets each complete channel message sent
 // to the destination, one at a time, on its own goroutine.
 func NewVirtual(client, source, dest string, onDest func(msg []byte)) (*Virtual, error) {
+	return newBridge(client, source, dest, false, onDest)
+}
+
+// NewIACBridge sends pedal messages to the named persistent IAC bus and publishes
+// only the LED feedback destination. It never creates a competing raw MIDI source.
+func NewIACBridge(client, bus, dest string, onDest func(msg []byte)) (*Virtual, error) {
+	return newBridge(client, bus, dest, true, onDest)
+}
+
+func newBridge(client, source, dest string, useIAC bool, onDest func(msg []byte)) (*Virtual, error) {
 	v := &Virtual{in: make(chan []byte, 1024), done: make(chan struct{})}
 	cs := C.CString(client)
 	defer C.free(unsafe.Pointer(cs))
@@ -163,11 +207,22 @@ func NewVirtual(client, source, dest string, onDest func(msg []byte)) (*Virtual,
 
 	ss := C.CString(source)
 	defer C.free(unsafe.Pointer(ss))
-	if st := C.newSource(v.client, ss, &v.src); st != C.noErr {
-		return fail("virtual source", st)
-	}
-	if st := describe(v.src, source); st != C.noErr {
-		return fail("virtual source's properties", st)
+	if useIAC {
+		v.bus = C.findIACDestination(ss)
+		if v.bus == 0 {
+			C.MIDIClientDispose(v.client)
+			return nil, fmt.Errorf("coremidi: enable IAC Driver bus %q in Audio MIDI Setup", source)
+		}
+		if st := C.newOutput(v.client, ss, &v.output); st != C.noErr {
+			return fail("IAC output port", st)
+		}
+	} else {
+		if st := C.newSource(v.client, ss, &v.src); st != C.noErr {
+			return fail("virtual source", st)
+		}
+		if st := describe(v.src, source); st != C.noErr {
+			return fail("virtual source's properties", st)
+		}
 	}
 
 	destsMu.Lock()
@@ -243,7 +298,11 @@ func (v *Virtual) Send(msg []byte) error {
 	if v.closed {
 		return errClosed
 	}
-	if st := C.sendMsg(v.src, (*C.Byte)(unsafe.Pointer(&msg[0])), C.int(len(msg))); st != C.noErr {
+	endpoint := v.src
+	if v.output != 0 {
+		endpoint = v.bus
+	}
+	if st := C.sendMsg(v.output, endpoint, (*C.Byte)(unsafe.Pointer(&msg[0])), C.int(len(msg))); st != C.noErr {
 		return fmt.Errorf("coremidi: send failed (OSStatus %d)", int(st))
 	}
 	return nil
@@ -258,7 +317,9 @@ func (v *Virtual) Close() {
 		return
 	}
 	v.closed = true
-	C.MIDIEndpointDispose(v.src)
+	if v.src != 0 {
+		C.MIDIEndpointDispose(v.src)
+	}
 	C.MIDIEndpointDispose(v.dst)
 	C.MIDIClientDispose(v.client)
 	v.mu.Unlock()

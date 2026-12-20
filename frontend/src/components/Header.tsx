@@ -150,8 +150,11 @@ export function Header({ state, children }: { state: State | null; children?: Re
             className="flex items-center gap-1.5"
             title={
               midi.ok
-                ? `Virtual MIDI ports\nTo your apps: ${midi.source}\nLED feedback from your DAW: ${midi.dest}`
-                : `MIDI unavailable\n${midi.error || "The virtual ports could not be created"}`
+title={
+  midi.ok
+    ? `Virtual MIDI ports\nTo your apps: ${midi.source}\nLED feedback from your DAW: ${midi.dest}`
+    : `MIDI unavailable\n${midi.error || "The virtual ports could not be created"}`
+}
             }
           >
             <Lamp on colour={midi.ok ? "cold" : "hot"} size={6} />

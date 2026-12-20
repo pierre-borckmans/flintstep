@@ -27,7 +27,7 @@ import (
 // a DAW's mapping survives a switch from one model to the other.
 const (
 	midiClient = product.Name
-	midiSource = product.MIDIPortName
+	midiSource = "Flintstep Raw"
 	midiDest   = product.MIDILEDPortName
 )
 
@@ -159,7 +159,7 @@ func (a *App) startup(ctx context.Context) {
 		},
 		OnWiden: func(n, lo, hi int) { a.emit("expwiden", ExpWiden{N: n, Low: lo, High: hi}) },
 	})
-	v, err := coremidi.NewVirtual(midiClient, midiSource, midiDest, a.bridge.Feedback)
+	v, err := coremidi.NewIACBridge(midiClient, midiSource, midiDest, a.bridge.Feedback)
 	if err != nil {
 		log.Printf("midi: %v", err)
 		a.mstate.Error = err.Error()
@@ -167,7 +167,7 @@ func (a *App) startup(ctx context.Context) {
 		a.midi = v
 		a.mstate.OK = true
 		a.bridge.SetOut(v)
-		log.Printf("midi: virtual source %q and destination %q up", midiSource, midiDest)
+		log.Printf("midi: IAC bus %q and LED destination %q up", midiSource, midiDest)
 	}
 
 	a.pedal = ble.NewManager(a.bridge.Handlers(), filepath.Join(dir, "ble-trace.log"))

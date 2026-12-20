@@ -28,6 +28,13 @@ import (
 // comboWindow is how long a switch that is part of a combo waits for its partner.
 const comboWindow = 60 * time.Millisecond
 
+// The Spark MIDI Controller color extension uses channel 16, CC 119 on the
+// LED destination only. 0 restores the configured color, 1 is purple, 2 is white.
+const (
+	bColorController = 119
+	bSwitch          = 5 // I, II, A, III, IV, B
+)
+
 type phase int
 
 const (
@@ -66,6 +73,7 @@ type Engine struct {
 	longOn  [sparkx.Switches]bool // Long toggles that are on
 	comboOn map[[2]int]bool       // combo toggles that are on, by pairKey
 	fb      map[fbKey]bool        // feedback received: lit or not
+	bColor  byte                  // temporary B lamp color override
 	exp     *sparkx.ExpScale
 	trig    [sparkx.ExpInputs]trigger // expression triggers (trigger.go)
 }
@@ -386,6 +394,14 @@ func (e *Engine) Feedback(msg []byte) bool {
 		return false
 	}
 	ch, num, v := int(msg[0]&0x0F)+1, int(msg[1]), msg[2]
+	if msg[0]&0xF0 == stCC && ch == 16 && num == bColorController {
+		if v > 2 {
+			return false
+		}
+		before := e.Lamps()
+		e.bColor = v
+		return e.Lamps() != before
+	}
 	var k fbKey
 	var on bool
 	switch msg[0] & 0xF0 {
@@ -408,7 +424,16 @@ func (e *Engine) Lamps() [sparkx.Switches]sparkx.Colour {
 	var out [sparkx.Switches]sparkx.Colour
 	for n := range out {
 		if e.lit(n) {
-			out[n] = dim(e.cfg.Switches[n].Colour, e.cfg.Brightness)
+			color := e.cfg.Switches[n].Colour
+			if n == bSwitch && e.cfg.LEDMode == LEDFeedback {
+				switch e.bColor {
+				case 1:
+					color = sparkx.Colour{R: 160, G: 32, B: 240}
+				case 2:
+					color = sparkx.Colour{R: 255, G: 255, B: 255}
+				}
+			}
+			out[n] = dim(color, e.cfg.Brightness)
 		}
 	}
 	return out
